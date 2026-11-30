@@ -123,6 +123,29 @@ vpsctl list                          # 全部账号节点清单 JSON
 vpsctl list --tag batch:20260908T120000Z --status active
 ```
 
+### 同一朵云账号配了两条：节点只列一遍
+
+同一个云账号可以在 accounts.json 里写多条，凭据照抄，只为带上不同的建机选项。典型做法是一条
+配 `ssh_password` 给 NMS 节点用，一条不带密码给 CI 用（带密码的账号与 `--user-data` 互斥）：
+
+```json
+{"name": "team2",    "provider": "digitalocean", "token": "<同一把 token>", "ssh_user": "root", "ssh_password": "<密码>"},
+{"name": "team2-ci", "provider": "digitalocean", "token": "<同一把 token>"}
+```
+
+凭据完全相同的几条（提供商 + token，或提供商 + AccessKey/SecretKey 都一样），在**列举**时只算一份：
+
+- `list`、管理台节点清单、`regions|sizes|images|keys`、按 `--tag` 选目标：每台机器只出现一次，
+  记在选中账号里靠前的那条名下（不带 `--only` 时即配置顺序）。
+- `--ids` 照样可以写任意一条的账号名（`team2-ci/<id>` 与 `team2/<id>` 指同一台），操作按你写的
+  账号名执行。
+- `-only team2-ci` 只选了后面那条时，它自己就是主账号，行为与以前完全一样。
+- `create` 不受影响：建机永远按 `-only` 选的那条账号的选项来。
+- `accounts list` 与管理台「账号」弹窗会给靠后的那条注明"与 X 同凭据"；管理台的账号数与账号
+  筛选下拉只算主账号。
+
+只认"凭据完全相同"。同一朵云账号另开了一把不同的 token，vpsctl 分辨不出来，仍会各列一遍。
+
 ### 导出 NMS 台账导入载荷：`--format nms`
 
 输出对齐 nms 仓 API 契约 04 §1.1 的节点对象（`id` 取节点名——重建后同名重导

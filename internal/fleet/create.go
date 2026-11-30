@@ -20,6 +20,10 @@ type AccountClient struct {
 	Name         string
 	ProviderName string
 	Provider     provider.Provider
+	// CredKey 是凭据身份（config.Account.CredKey）：几条账号的值相同，说明它们是同一朵云
+	// 账号的几份配置（典型是 token 复用、一条带密码一条不带），列举节点时只算一份，见
+	// ListingClients。空串表示未知，不参与归并。
+	CredKey string
 }
 
 // Options 描述一次批量创建。

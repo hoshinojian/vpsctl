@@ -1243,3 +1243,128 @@ func TestCreateStoresRandomPasswords(t *testing.T) {
 		t.Errorf("销毁后密码记录应清掉: %v %v", entries, err)
 	}
 }
+
+/* ---- 同凭据账号条目的归并 ---- */
+
+// dropletIDs 取一次清单里各节点的 "account/id"，保持返回顺序。
+func dropletIDs(t *testing.T, base string) []string {
+	t.Helper()
+	resp, err := http.Get(base + "/api/droplets")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got listResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	out := make([]string, 0, len(got.Droplets))
+	for _, d := range got.Droplets {
+		out = append(out, d.Account+"/"+d.ID)
+	}
+	return out
+}
+
+// accountShares 取账号视图里各账号"与谁同凭据"（没归并的不在表里）。
+func accountShares(t *testing.T, base string) map[string]string {
+	t.Helper()
+	resp, err := http.Get(base + "/api/accounts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var got accountsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	out := map[string]string{}
+	for _, a := range got.Accounts {
+		if a.SharesCredentialsWith != "" {
+			out[a.Name] = a.SharesCredentialsWith
+		}
+	}
+	return out
+}
+
+// 同凭据的两条账号（token 复用：一条带密码给 NMS 用、一条不带给 CI 用）在清单里只出现一次、
+// 记在靠前那条名下，别名那份清单根本不去拉；账号视图标出"与谁同凭据"且不外露凭据。
+func TestDropletsMergeSameCredentialAccounts(t *testing.T) {
+	cfg := &config.File{Accounts: []config.Account{
+		{Name: "team2", Provider: "digitalocean", Token: "tok", SSHUser: "root", SSHPassword: "pw"},
+		{Name: "team2-ci", Provider: "digitalocean", Token: "tok"},
+	}}
+	key := cfg.Accounts[0].CredKey()
+	s := New([]fleet.AccountClient{
+		{Name: "team2", ProviderName: "digitalocean", Provider: &fakeProvider{servers: []provider.Server{
+			{ID: "1", Account: "team2", Name: "ci-nms-team2-ci-sgp1-01", Status: "active", Region: "sgp1", Size: "c2-4vcpu-8gb", IPv4Public: "203.0.113.1", Tags: []string{"ciorch"}},
+		}}, CredKey: key},
+		{Name: "team2-ci", ProviderName: "digitalocean",
+			Provider: &fakeProvider{servers: []provider.Server{{ID: "ghost", Account: "team2-ci", Name: "ghost", Status: "active"}}}, CredKey: key},
+	}, cfg, filepath.Join(t.TempDir(), "accounts.json"))
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+
+	if got := strings.Join(dropletIDs(t, srv.URL), ","); got != "team2/1" {
+		t.Errorf("同凭据的两条账号应只列主账号的一份: %q", got)
+	}
+	if got := accountShares(t, srv.URL); got["team2-ci"] != "team2" || got["team2"] != "" {
+		t.Errorf("账号视图应标出 team2-ci 与 team2 同凭据: %v", got)
+	}
+	resp, err := http.Get(srv.URL + "/api/accounts")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if strings.Contains(string(body), key) || strings.Contains(string(body), `"tok`) {
+		t.Error("账号视图外露了凭据或凭据身份: " + string(body))
+	}
+}
+
+// 管理台里新增、编辑账号后凭据身份跟着走：新增一条复用同一把 token 的账号不会把节点再列
+// 一遍；别名换成另一把 token 后两家的节点各列各的。
+func TestCredentialIdentityTracksAccountEdits(t *testing.T) {
+	cfg := &config.File{Accounts: []config.Account{
+		{Name: "team2", Provider: "digitalocean", Token: "tok", SSHUser: "root", SSHPassword: "pw"},
+	}}
+	cfgPath := filepath.Join(t.TempDir(), "accounts.json")
+	if err := config.Save(cfgPath, cfg); err != nil {
+		t.Fatal(err)
+	}
+	fps := map[string]*fakeProvider{
+		"team2":    {servers: []provider.Server{{ID: "1", Account: "team2", Name: "n1", Status: "active"}}},
+		"team2-ci": {servers: []provider.Server{{ID: "2", Account: "team2-ci", Name: "n2", Status: "active"}}},
+	}
+	s := New([]fleet.AccountClient{
+		{Name: "team2", ProviderName: "digitalocean", Provider: fps["team2"], CredKey: cfg.Accounts[0].CredKey()},
+	}, cfg, cfgPath)
+	s.newProvider = func(_, account string, _ provider.Credentials) (provider.Provider, error) {
+		return fps[account], nil
+	}
+	srv := httptest.NewServer(s.Handler())
+	t.Cleanup(srv.Close)
+
+	code, out := postJSON(t, srv.URL+"/api/accounts", map[string]any{
+		"name": "team2-ci", "provider": "digitalocean", "token": "tok",
+	})
+	if code != http.StatusOK {
+		t.Fatalf("新增账号 status = %d out=%v", code, out)
+	}
+	if got := strings.Join(dropletIDs(t, srv.URL), ","); got != "team2/1" {
+		t.Errorf("复用同一把 token 的新账号不应把节点再列一遍: %q", got)
+	}
+	if got := accountShares(t, srv.URL); got["team2-ci"] != "team2" {
+		t.Errorf("新增后应标出与 team2 同凭据: %v", got)
+	}
+
+	code, out = sendJSON(t, http.MethodPut, srv.URL+"/api/accounts/team2-ci", map[string]any{"token": "tok-2"})
+	if code != http.StatusOK {
+		t.Fatalf("编辑账号 status = %d out=%v", code, out)
+	}
+	if got := strings.Join(dropletIDs(t, srv.URL), ","); got != "team2/1,team2-ci/2" {
+		t.Errorf("别名换成另一把 token 后应各列各的: %q", got)
+	}
+	if got := accountShares(t, srv.URL); got["team2-ci"] != "" {
+		t.Errorf("换成另一把 token 后不再是别名: %v", got)
+	}
+}

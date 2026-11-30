@@ -50,6 +50,8 @@ const FIXTURE_DROPLETS = {
 const ACCOUNTS = [
   { name: "do-1", provider: "digitalocean", ssh_user: "root", has_password: true },
   { name: "do-2", provider: "digitalocean", ssh_user: "root", has_password: true },
+  // 与 do-2 同凭据（token 复用）：节点并入 do-2，不计入账号数与筛选下拉，但建机弹窗里照常可选
+  { name: "do-2-ci", provider: "digitalocean", ssh_user: "", has_password: false, shares_credentials_with: "do-2" },
   { name: "tc-1", provider: "tencent-cvm", ssh_user: "", has_password: false },
   { name: "lh-1", provider: "tencent-lighthouse", ssh_user: "", has_password: false },
   { name: "al-1", provider: "aliyun-ecs", ssh_user: "", has_password: false },
@@ -175,6 +177,7 @@ const driver = `
       kpiCost: document.getElementById("kpi-cost").textContent,
       kpiCostSub: document.getElementById("kpi-cost-sub").textContent,
       cloudOptions: [...document.getElementById("f-provider").children].map(o => o.text),
+      accountOptions: [...document.getElementById("f-account").children].map(o => o.text),
       rows,
     };
     // 云平台筛选：只看腾讯云（云服务器 + 轻量都算）
@@ -255,6 +258,12 @@ const driver = `
     bannerEl.className = ""; bannerEl.textContent = "";
     document.getElementById("modal-create").hidden = true;
 
+    // 账号弹窗：与另一条同凭据的账号要注明"节点并入谁"（桩的 click() 是空操作，直接调挂上去的处理）。
+    // 这里只让出一个事件循环——下面等页面驱动完成的总时限只有 700ms，驱动本身已经用掉 660ms
+    document.getElementById("btn-accounts").onclick();
+    await new Promise(r => setTimeout(r, 0));
+    out.acctList = text(document.getElementById("acct-list"));
+
     globalThis.__ui = out;
   } catch (e) { globalThis.__ui = { error: (e && e.stack) || String(e) }; }
 })();
@@ -278,6 +287,12 @@ check("summary 已渲染", (ui.summary ?? "").includes("个账号"), ui.summary 
 check(`表格行数 = ${n}`, ui.rowsCount === n, `got ${ui.rowsCount}`);
 check("KPI 节点总数已更新", ui.kpiTotal === String(n), `got ${ui.kpiTotal}`);
 check(`地图 marker = ${markerCount}（有坐标节点按坐标聚合）`, ui.markers === markerCount, `got ${ui.markers}`);
+
+// 同凭据的账号条目（do-2-ci 与 do-2 是同一朵云账号）：不计入账号数、不进账号筛选下拉
+check("summary 的账号数不含同凭据的别名", (ui.summary ?? "").startsWith("5 个账号"), ui.summary);
+check("账号筛选下拉不含别名",
+  (ui.accountOptions ?? []).some(t => t.startsWith("do-2（")) && !(ui.accountOptions ?? []).some(t => t.includes("do-2-ci")),
+  JSON.stringify(ui.accountOptions));
 
 // 云平台：每行都有标签，筛选下拉按云归并（腾讯云两条产品线算一家）
 const wantCloud = { "do-1-node-a": "DO", "tc-1-node-d": "腾讯云", "lh-1-node-e": "腾讯云", "al-1-node-f": "阿里云", "al-1-node-g": "阿里云" };
@@ -328,6 +343,16 @@ check("目录还在加载时不能点「创建」", ui.raceSubmitDisabledWhileLo
 check("创建弹窗的账号带云平台名",
   ["do-1 · DigitalOcean", "tc-1 · 腾讯云", "lh-1 · 腾讯云", "al-1 · 阿里云"].every(t => (ui.createAccountOptions ?? []).includes(t)),
   JSON.stringify(ui.createAccountOptions));
+// 建机永远按每条账号自己的选项来：同凭据的别名在创建弹窗里照常可选
+check("创建弹窗仍列出同凭据的别名账号", (ui.createAccountOptions ?? []).includes("do-2-ci · DigitalOcean"),
+  JSON.stringify(ui.createAccountOptions));
+// 账号弹窗：别名那行注明与谁同凭据，主账号那行不加
+check("账号弹窗给别名注明「与 do-2 同凭据」",
+  (ui.acctList ?? "").includes("do-2-ci · digitalocean · ssh: root · 无密码 · 与 do-2 同凭据，节点并入 do-2"),
+  ui.acctList);
+check("账号弹窗里主账号那行不加备注",
+  (ui.acctList ?? "").includes("do-2 · digitalocean · ssh: root · 密码已配置||编辑")
+  && !(ui.acctList ?? "").includes("do-2 · digitalocean · ssh: root · 密码已配置 · 与"), ui.acctList);
 check("轻量账号说明「建一次付一个月」", (ui.lightEstimate ?? "").includes("建一次付一个月")
   && (ui.lightEstimate ?? "").includes("CNY 35.00") && (ui.lightEstimate ?? "").includes("自动续费"), ui.lightEstimate);
 check("轻量 + Ubuntu 提示以后不能重装", (ui.lightWarnUbuntu ?? "").includes("不能重装"), ui.lightWarnUbuntu);

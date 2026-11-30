@@ -27,7 +27,7 @@ func loadAccounts(pathOverride string) (*config.File, string, error) {
 	return f, path, nil
 }
 
-// buildClients 为每个账号构造客户端。
+// buildClients 为每个账号构造客户端（带凭据身份：同凭据的几条账号列举节点时只算一份）。
 func buildClients(cfg *config.File) ([]fleet.AccountClient, error) {
 	clients := make([]fleet.AccountClient, 0, len(cfg.Accounts))
 	for _, a := range cfg.Accounts {
@@ -36,7 +36,7 @@ func buildClients(cfg *config.File) ([]fleet.AccountClient, error) {
 			return nil, fmt.Errorf("账号 %s: %w", a.Name, err)
 		}
 		clients = append(clients, fleet.AccountClient{
-			Name: a.Name, ProviderName: a.Provider, Provider: p,
+			Name: a.Name, ProviderName: a.Provider, Provider: p, CredKey: a.CredKey(),
 		})
 	}
 	return clients, nil

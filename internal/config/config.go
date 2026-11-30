@@ -2,6 +2,8 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +33,23 @@ type Account struct {
 // Credentials 把账号凭据转成构造客户端用的形态。
 func (a Account) Credentials() provider.Credentials {
 	return provider.Credentials{Token: a.Token, AccessKey: a.AccessKey, SecretKey: a.SecretKey}
+}
+
+// CredKey 返回账号的"凭据身份"——提供商与凭据的哈希，不含明文。同一朵云账号在配置里
+// 写了两条（token 复用：一条带 ssh_password 给 NMS 用，一条不带密码给 CI 的 user-data 用）
+// 时两条的值相同，列举节点靠它归并成一份。凭据不全（没有 token、密钥对也不完整）返回
+// 空串，调用方视为身份未知、不参与归并。
+func (a Account) CredKey() string {
+	h := sha256.New()
+	switch {
+	case a.Token != "":
+		fmt.Fprintf(h, "%s\x00token\x00%s", a.Provider, a.Token)
+	case a.AccessKey != "" && a.SecretKey != "":
+		fmt.Fprintf(h, "%s\x00keypair\x00%s\x00%s", a.Provider, a.AccessKey, a.SecretKey)
+	default:
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 // File 是 accounts.json 的顶层结构。

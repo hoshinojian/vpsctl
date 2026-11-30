@@ -44,9 +44,23 @@ func SelectByTag(servers []provider.Server, tag string) []Target {
 
 // SelectByIDs 按 "account/id" 精确选择目标；任一不存在即报错（宁可不动手）。
 func SelectByIDs(servers []provider.Server, ids []string) ([]Target, error) {
+	return SelectByIDsIn(servers, ids, nil)
+}
+
+// SelectByIDsIn 同 SelectByIDs，并接受别名账号：aliasOf 给出"别名 → 清单里的账号名"
+// （AliasOf）。同一朵云账号配了几条时节点只记在靠前那条名下，但 --ids 写别名同样认，
+// 操作照用户写的账号名执行——建机时按账号名记下的随机密码只在那个名字下找得到。
+func SelectByIDsIn(servers []provider.Server, ids []string, aliasOf map[string]string) ([]Target, error) {
 	known := make(map[string]Target, len(servers))
 	for _, s := range servers {
 		known[s.Account+"/"+s.ID] = Target{Account: s.Account, ID: s.ID}
+	}
+	for alias, primary := range aliasOf {
+		for _, s := range servers {
+			if s.Account == primary {
+				known[alias+"/"+s.ID] = Target{Account: alias, ID: s.ID}
+			}
+		}
 	}
 	out := make([]Target, 0, len(ids))
 	for _, key := range ids {
@@ -57,6 +71,46 @@ func SelectByIDs(servers []provider.Server, ids []string) ([]Target, error) {
 		out = append(out, t)
 	}
 	return out, nil
+}
+
+// ListingClients 返回"用来列举"的客户端：凭据身份（CredKey）相同的账号条目只保留顺序里
+// 靠前的一条，节点由它拉取、记在它名下；CredKey 为空的各算各的。返回值是入参的子序列，
+// 顺序不变。
+//
+// 同一朵云账号常会被配成两条——带 ssh_password 的一条给 NMS 用，不带密码的一条给 CI 的
+// user-data 用（两者在建机时互斥）——凭据是复用的。不归并的话 `list` 与管理台里每台机器
+// 都会出现两遍，`-tag` 不带 `-only` 时同一台还会被选两遍。
+func ListingClients(clients []AccountClient) []AccountClient {
+	seen := make(map[string]bool, len(clients))
+	out := make([]AccountClient, 0, len(clients))
+	for _, c := range clients {
+		if c.CredKey != "" {
+			if seen[c.CredKey] {
+				continue
+			}
+			seen[c.CredKey] = true
+		}
+		out = append(out, c)
+	}
+	return out
+}
+
+// AliasOf 返回被 ListingClients 归并掉的账号："别名 → 同凭据里靠前的那条账号名"。
+// 只传了别名一条时（-only team2-ci）它自己就是主账号，不在返回表里。
+func AliasOf(clients []AccountClient) map[string]string {
+	primaryOf := make(map[string]string, len(clients))
+	out := map[string]string{}
+	for _, c := range clients {
+		if c.CredKey == "" {
+			continue
+		}
+		if primary, ok := primaryOf[c.CredKey]; ok {
+			out[c.Name] = primary
+			continue
+		}
+		primaryOf[c.CredKey] = c.Name
+	}
+	return out
 }
 
 func clientByID(clients []AccountClient) map[string]provider.Provider {

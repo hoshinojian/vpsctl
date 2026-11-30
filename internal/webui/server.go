@@ -337,6 +337,9 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDroplets(w http.ResponseWriter, r *http.Request) {
 	clients, _, cfg := s.snapshot()
+	// 凭据相同的账号条目只列靠前的那条：同一朵云账号配了两条（token 复用）时每台机器
+	// 不再出现两遍
+	clients = fleet.ListingClients(clients)
 	out := make([][]uiDroplet, len(clients))
 	errs := make([]accountError, len(clients))
 	var wg sync.WaitGroup
@@ -578,6 +581,9 @@ type accountView struct {
 	Provider    string `json:"provider"`
 	SSHUser     string `json:"ssh_user"`
 	HasPassword bool   `json:"has_password"`
+	// SharesCredentialsWith：这条账号与另一条凭据相同（同一朵云账号配了两条，token 复用），
+	// 节点并入靠前那条、不在本条名下重复列出——给前端一句说明用。主账号与独立账号为空。
+	SharesCredentialsWith string `json:"shares_credentials_with,omitempty"`
 }
 
 type accountsResponse struct {
@@ -622,17 +628,19 @@ func (s *Server) handleAccounts(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusForbidden, "账号管理仅限本机回环访问")
 		return
 	}
-	_, _, cfg := s.snapshot()
+	clients, _, cfg := s.snapshot()
 	// 未注册任何密钥对型提供商时也回空数组而不是 null，前端按数组处理
 	keyPairs := provider.KeyPairProviders()
 	if keyPairs == nil {
 		keyPairs = []string{}
 	}
+	alias := fleet.AliasOf(clients)
 	resp := accountsResponse{Providers: provider.Names(), KeyPairs: keyPairs}
 	for _, a := range cfg.Accounts {
 		resp.Accounts = append(resp.Accounts, accountView{
 			Name: a.Name, Provider: a.Provider, SSHUser: a.SSHUser,
-			HasPassword: a.SSHPassword != "",
+			HasPassword:           a.SSHPassword != "",
+			SharesCredentialsWith: alias[a.Name],
 		})
 	}
 	writeJSON(w, http.StatusOK, resp)
@@ -666,18 +674,19 @@ func (s *Server) handleAddAccount(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.cfg.Accounts = append(s.cfg.Accounts, config.Account{
+	added := config.Account{
 		Name: req.Name, Provider: req.Provider, Token: req.Token,
 		AccessKey: req.AccessKey, SecretKey: req.SecretKey,
 		SSHUser: req.SSHUser, SSHPassword: req.SSHPassword,
-	})
+	}
+	s.cfg.Accounts = append(s.cfg.Accounts, added)
 	if err := config.Save(s.cfgPath, s.cfg); err != nil {
 		s.cfg.Accounts = s.cfg.Accounts[:len(s.cfg.Accounts)-1] // 回滚内存
 		httpError(w, http.StatusInternalServerError, "保存账号文件失败: "+err.Error())
 		return
 	}
 	s.clients = append(s.clients, fleet.AccountClient{
-		Name: req.Name, ProviderName: req.Provider, Provider: p,
+		Name: req.Name, ProviderName: req.Provider, Provider: p, CredKey: added.CredKey(),
 	})
 	s.byAccount[req.Name] = p
 	s.logOpLocked("account", "新增账号 "+req.Name, 1, 0)
@@ -737,13 +746,15 @@ func (s *Server) handleEditAccount(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusInternalServerError, "保存账号文件失败: "+err.Error())
 		return
 	}
-	// 提供商凭据变更才需要重建客户端；SSH 凭据字段不影响客户端
+	// 提供商凭据变更才需要重建客户端；SSH 凭据字段不影响客户端。凭据身份一并更新——
+	// 换成与另一条账号相同的 token 就并进它，换成另一把就各自成家。
 	if a.Token != old.Token || a.AccessKey != old.AccessKey || a.SecretKey != old.SecretKey {
 		if p, err := s.newProvider(a.Provider, a.Name, a.Credentials()); err == nil {
 			s.byAccount[a.Name] = p
 			for i := range s.clients {
 				if s.clients[i].Name == a.Name {
 					s.clients[i].Provider = p
+					s.clients[i].CredKey = a.CredKey()
 				}
 			}
 		}
@@ -816,7 +827,9 @@ func (s *Server) handleNMSPayload(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 并行拉取各账号节点（与 handleDroplets 同模式）
+	// 并行拉取各账号节点（与 handleDroplets 同模式）。凭据相同的账号条目只列靠前的那条：
+	// 载荷里同一台出现两遍会被 NMS 按"载荷内重复 id"整单拒绝。
+	clients = fleet.ListingClients(clients)
 	servers := make([]fleet.ServerJSON, 0, 16)
 	errs := make([]accountError, len(clients))
 	var wg sync.WaitGroup
