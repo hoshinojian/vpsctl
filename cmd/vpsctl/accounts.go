@@ -13,6 +13,7 @@ import (
 	"text/tabwriter"
 
 	"github.com/hoshinojian/vpsctl/internal/config"
+	"github.com/hoshinojian/vpsctl/internal/fleet"
 	"github.com/hoshinojian/vpsctl/internal/provider"
 )
 
@@ -45,7 +46,9 @@ func accountsList(args []string) error {
 		return err
 	}
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "名称\t提供商\tSSH用户\t密码")
+	fmt.Fprintln(tw, "名称\t提供商\tSSH用户\t密码\t备注")
+	// 凭据相同的账号条目里靠后的是别名，节点并入靠前那条——这里注明，免得看着像漏列
+	alias := credentialAliases(cfg.Accounts)
 	for _, a := range cfg.Accounts {
 		user := a.SSHUser
 		if user == "" {
@@ -55,9 +58,23 @@ func accountsList(args []string) error {
 		if a.SSHPassword != "" {
 			pw = "已配置"
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", a.Name, a.Provider, user, pw)
+		note := ""
+		if primary, ok := alias[a.Name]; ok {
+			note = "与 " + primary + " 同凭据，节点并入 " + primary
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", a.Name, a.Provider, user, pw, note)
 	}
 	return tw.Flush()
+}
+
+// credentialAliases 找出凭据相同的账号条目里靠后的那些（"别名 → 靠前那条账号名"），
+// 口径与列举节点时的归并一致。
+func credentialAliases(accounts []config.Account) map[string]string {
+	clients := make([]fleet.AccountClient, 0, len(accounts))
+	for _, a := range accounts {
+		clients = append(clients, fleet.AccountClient{Name: a.Name, CredKey: a.CredKey()})
+	}
+	return fleet.AliasOf(clients)
 }
 
 // editFlags 抽出 add/edit 共用的凭据字段：单 Token 型提供商填 token，

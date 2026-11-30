@@ -37,7 +37,8 @@ func runList(kind string, args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	for i, ac := range clients {
+	// 凭据相同的账号条目只列靠前的那条：同一朵云账号的可选值是同一份，不必分节重复
+	for i, ac := range fleet.ListingClients(clients) {
 		if i > 0 {
 			fmt.Fprintln(tw)
 		}

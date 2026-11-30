@@ -67,7 +67,8 @@ func runNodeList(args []string) error {
 		return err
 	}
 
-	entries, errs := listAll(context.Background(), clients)
+	// 凭据相同的账号条目只列靠前的那条（同一朵云账号配了两条时每台机器不再出现两遍）
+	entries, errs := listAll(context.Background(), fleet.ListingClients(clients))
 	entries = filterNodes(entries, *tag, *status)
 
 	ctx, stop := signalContext()

@@ -28,6 +28,9 @@ func signalContext() (context.Context, func()) {
 // resolveTargets 按 --tag / --ids（account/id 逗号分隔）解析操作目标，
 // 两者互斥且必给其一。解析需要实时拉取各账号节点；任一账号查询失败即中止
 // （破坏性操作宁可不动手）。
+//
+// 凭据相同的账号条目只盘点靠前的那条：同一朵云账号配了两条时，同一台机器不会被选两遍；
+// --ids 仍可写别名账号（fleet.SelectByIDsIn）。
 func resolveTargets(ctx context.Context, clients []fleet.AccountClient, tag, idsCSV string) ([]fleet.Target, error) {
 	tag, idsCSV = strings.TrimSpace(tag), strings.TrimSpace(idsCSV)
 	switch {
@@ -37,7 +40,7 @@ func resolveTargets(ctx context.Context, clients []fleet.AccountClient, tag, ids
 		return nil, errors.New("需要 --tag 或 --ids 指定操作目标（可用 list 查看节点）")
 	}
 	var servers []provider.Server
-	for _, ac := range clients {
+	for _, ac := range fleet.ListingClients(clients) {
 		ss, err := ac.Provider.List(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("账号 %s 查询节点失败: %w（破坏性操作要求全部账号可查询）", ac.Name, err)
@@ -47,7 +50,7 @@ func resolveTargets(ctx context.Context, clients []fleet.AccountClient, tag, ids
 	if tag != "" {
 		return fleet.SelectByTag(servers, tag), nil
 	}
-	return fleet.SelectByIDs(servers, splitCSV(idsCSV))
+	return fleet.SelectByIDsIn(servers, splitCSV(idsCSV), fleet.AliasOf(clients))
 }
 
 // confirmCount 交互式确认台数：--confirm 给了直接校验；否则从 stdin 读。
