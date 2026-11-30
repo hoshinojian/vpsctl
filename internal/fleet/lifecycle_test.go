@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -287,5 +288,66 @@ func TestWaitGoneUnknownAccount(t *testing.T) {
 func TestWaitGoneEmptyTargets(t *testing.T) {
 	if err := WaitGone(context.Background(), nil, nil, WaitGoneOptions{Timeout: time.Minute}); err != nil {
 		t.Errorf("空目标应直接返回: %v", err)
+	}
+}
+
+// ---- 同凭据账号条目的归并 ----
+
+func clientNames(clients []AccountClient) []string {
+	out := make([]string, 0, len(clients))
+	for _, c := range clients {
+		out = append(out, c.Name)
+	}
+	return out
+}
+
+// 凭据身份相同的多条账号（同一朵云账号配了两条：一条带 ssh_password、一条不带）列举时只留
+// 顺序里靠前的一条，其余记为它的别名；没填 CredKey 的各算各的。
+func TestListingClientsMergesSameCredentials(t *testing.T) {
+	clients := []AccountClient{
+		{Name: "team2", CredKey: "k1"},
+		{Name: "team3", CredKey: "k2"},
+		{Name: "team2-ci", CredKey: "k1"},
+		{Name: "bare-a"},
+		{Name: "bare-b"},
+	}
+	if got := clientNames(ListingClients(clients)); !slices.Equal(got, []string{"team2", "team3", "bare-a", "bare-b"}) {
+		t.Errorf("ListingClients = %v", got)
+	}
+	if got := AliasOf(clients); len(got) != 1 || got["team2-ci"] != "team2" {
+		t.Errorf("AliasOf = %v", got)
+	}
+
+	// 只选中别名（-only team2-ci）：它自己就是主账号，照常列举
+	solo := clients[2:3]
+	if got := clientNames(ListingClients(solo)); !slices.Equal(got, []string{"team2-ci"}) || len(AliasOf(solo)) != 0 {
+		t.Errorf("别名单独被选中时应照常列举: %v %v", got, AliasOf(solo))
+	}
+
+	// 谁是主账号看传入顺序（-only 写的顺序），不是名字
+	reordered := []AccountClient{clients[2], clients[0]}
+	if got := clientNames(ListingClients(reordered)); !slices.Equal(got, []string{"team2-ci"}) {
+		t.Errorf("ListingClients(reordered) = %v", got)
+	}
+	if got := AliasOf(reordered); got["team2"] != "team2-ci" {
+		t.Errorf("AliasOf(reordered) = %v", got)
+	}
+}
+
+// --ids 写别名也认：节点只记在主账号名下，但操作照用户写的账号名执行——建机时按账号名记下
+// 的随机密码只在那个名字下找得到。别名下不存在的 id 照旧报错。
+func TestSelectByIDsAcceptsAlias(t *testing.T) {
+	servers := []provider.Server{{ID: "1", Account: "team2"}, {ID: "2", Account: "team2"}}
+	alias := map[string]string{"team2-ci": "team2"}
+	got, err := SelectByIDsIn(servers, []string{"team2/1", "team2-ci/1", "team2-ci/2"}, alias)
+	want := []Target{{Account: "team2", ID: "1"}, {Account: "team2-ci", ID: "1"}, {Account: "team2-ci", ID: "2"}}
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("SelectByIDsIn = %+v err=%v", got, err)
+	}
+	if got, err := SelectByIDs(servers, []string{"team2/1"}); err != nil || got[0].Account != "team2" {
+		t.Errorf("没有别名表时应照旧: %+v err=%v", got, err)
+	}
+	if _, err := SelectByIDsIn(servers, []string{"team2-ci/9"}, alias); err == nil || !strings.Contains(err.Error(), "team2-ci/9") {
+		t.Errorf("别名下不存在的目标应报错: %v", err)
 	}
 }

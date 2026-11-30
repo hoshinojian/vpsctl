@@ -207,3 +207,42 @@ func TestFileFindAndRemove(t *testing.T) {
 		t.Errorf("删除失败时不应变更: %+v", f.Accounts)
 	}
 }
+
+// CredKey 是账号的"凭据身份"：同一朵云账号配了两条（token 复用，一条带 ssh_password 给
+// NMS 用、一条不带密码给 CI 的 user-data 用）时两条的值相同——列举节点靠它归并。
+// token 不同、提供商不同、密钥对不完整的都各算各的；值里不能带凭据明文。
+func TestAccountCredKey(t *testing.T) {
+	team2 := Account{Name: "team2", Provider: "digitalocean", Token: "tok-x", SSHUser: "root", SSHPassword: "pw"}
+	ci := Account{Name: "team2-ci", Provider: "digitalocean", Token: "tok-x"}
+	if team2.CredKey() == "" || team2.CredKey() != ci.CredKey() {
+		t.Errorf("同 token 的两条应同凭据身份: %q vs %q", team2.CredKey(), ci.CredKey())
+	}
+	if strings.Contains(team2.CredKey(), "tok-x") {
+		t.Error("CredKey 不应含 token 明文")
+	}
+	for _, a := range []Account{
+		{Name: "team3", Provider: "digitalocean", Token: "tok-y"},                   // 另一把 token
+		{Name: "x", Provider: "vultr", Token: "tok-x"},                              // 同串 token、别的提供商
+		{Name: "half", Provider: "tencent-cvm", AccessKey: "tok-x", SecretKey: "s"}, // 密钥对型不按 token 认
+	} {
+		if a.CredKey() == team2.CredKey() {
+			t.Errorf("%+v 不该与 team2 同凭据身份", a)
+		}
+	}
+	tc1 := Account{Name: "tc-1", Provider: "tencent-cvm", AccessKey: "AK", SecretKey: "SK"}
+	tc2 := Account{Name: "tc-1-ci", Provider: "tencent-cvm", AccessKey: "AK", SecretKey: "SK", SSHUser: "root"}
+	if tc1.CredKey() == "" || tc1.CredKey() != tc2.CredKey() {
+		t.Errorf("同密钥对的两条应同凭据身份: %q vs %q", tc1.CredKey(), tc2.CredKey())
+	}
+	if strings.Contains(tc1.CredKey(), "SK") {
+		t.Error("CredKey 不应含 SecretKey 明文")
+	}
+	for _, a := range []Account{
+		{Name: "bare", Provider: "digitalocean"},
+		{Name: "half", Provider: "tencent-cvm", AccessKey: "AK"},
+	} {
+		if a.CredKey() != "" {
+			t.Errorf("凭据不全应为空串: %+v", a)
+		}
+	}
+}
