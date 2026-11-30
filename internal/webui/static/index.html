@@ -566,7 +566,9 @@ async function load() {
   if (acRes.status === 'fulfilled' && acRes.value && Array.isArray(acRes.value.accounts)) {
     accountInfo = {};
     acRes.value.accounts.forEach(a => (accountInfo[a.name] = a));
-    if (acRes.value.accounts.length) allAccounts = acRes.value.accounts.map(a => a.name);
+    // 凭据相同的账号条目（同一朵云账号配了两条）节点并入靠前那条：不计入账号数、不进筛选下拉
+    const listed = acRes.value.accounts.filter(a => !a.shares_credentials_with);
+    if (listed.length) allAccounts = listed.map(a => a.name);
   }
   pendingOps = droplets.some(d => !SETTLED_STATUS.has(d.status));
   render();
@@ -1317,7 +1319,9 @@ async function loadAccounts() {
       div.style.display = 'flex'; div.style.alignItems = 'center'; div.style.gap = '8px';
       const text = document.createElement('span');
       text.textContent = `${a.name} · ${a.provider} · ssh: ${a.ssh_user || 'root'}`
-        + (a.has_password ? ' · 密码已配置' : ' · 无密码');
+        + (a.has_password ? ' · 密码已配置' : ' · 无密码')
+        + (a.shares_credentials_with
+          ? ` · 与 ${a.shares_credentials_with} 同凭据，节点并入 ${a.shares_credentials_with}` : '');
       const btnEdit = document.createElement('button');
       btnEdit.textContent = '编辑';
       btnEdit.onclick = () => startEdit(a);
