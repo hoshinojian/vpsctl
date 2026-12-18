@@ -170,8 +170,11 @@ func (c *Client) once(ctx context.Context, host, service, version, action, regio
 		}
 		return fmt.Errorf("腾讯云 %s %s: %w", service, action, err)
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	_ = resp.Body.Close()
+	if len(data) > maxBodyBytes {
+		return fmt.Errorf("%s: 响应超过 %d 字节", action, maxBodyBytes)
+	}
 	if err != nil {
 		return fmt.Errorf("腾讯云 %s %s: 读取响应: %w", service, action, err)
 	}

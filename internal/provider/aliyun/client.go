@@ -166,8 +166,11 @@ func (c *Client) once(ctx context.Context, host, version, action, query string, 
 		}
 		return fmt.Errorf("阿里云 %s: %w", action, err)
 	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes))
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	_ = resp.Body.Close()
+	if len(data) > maxBodyBytes {
+		return fmt.Errorf("%s: 响应超过 %d 字节", action, maxBodyBytes)
+	}
 	if err != nil {
 		return fmt.Errorf("阿里云 %s: 读取响应: %w", action, err)
 	}

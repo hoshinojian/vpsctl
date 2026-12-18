@@ -195,7 +195,8 @@ func TestHostNameAndToken(t *testing.T) {
 		}
 	}
 	tok := clientToken("vps-节点-with-中文")
-	if len(tok) > 64 || !strings.HasPrefix(tok, "vpsctl-") || clientToken("a") == clientToken("a") {
+	first := clientToken("a")
+	if len(tok) > 64 || !strings.HasPrefix(tok, "vpsctl-") || first == clientToken("a") {
 		t.Errorf("clientToken = %q（应以 vpsctl- 开头、≤64、每次不同）", tok)
 	}
 }

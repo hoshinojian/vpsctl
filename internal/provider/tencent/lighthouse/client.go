@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -543,10 +542,4 @@ func tencentTags(tags []string) []tag {
 		out = append(out, tag{Key: key, Value: value})
 	}
 	return out
-}
-
-// sorted 把字符串排序（目录输出用）。
-func sorted(ss []string) []string {
-	sort.Strings(ss)
-	return ss
 }

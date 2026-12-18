@@ -205,7 +205,8 @@ func TestHostNameAndToken(t *testing.T) {
 			t.Errorf("clientToken 含非 ASCII 可打印字符: %q", tok)
 		}
 	}
-	if tencent.ClientToken("a") == tencent.ClientToken("a") {
+	first := tencent.ClientToken("a")
+	if first == tencent.ClientToken("a") {
 		t.Error("两次生成的幂等令牌不应相同")
 	}
 }
