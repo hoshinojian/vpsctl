@@ -14,10 +14,10 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
-	"sync"
 	"time"
 
 	"github.com/hoshinojian/vpsctl/internal/fleet"
+	"github.com/hoshinojian/vpsctl/internal/privatefile"
 	"github.com/hoshinojian/vpsctl/internal/provider"
 )
 
@@ -120,7 +120,6 @@ func Provision(o *fleet.Options, specs map[string]Spec) (map[string]Entry, error
 // Store 是密码库：account/实例ID → 凭据。每次操作都现读现写磁盘上的文件——CLI 与
 // 管理台是两个进程，各持一份内存副本会互相覆盖对方新写的条目。
 type Store struct {
-	mu   sync.Mutex
 	path string
 	now  func() time.Time
 }
@@ -138,8 +137,6 @@ func Key(account, id string) string { return account + "/" + id }
 // Load 读出全部记录；密码库文件不存在按空库处理（还没建过节点、或存量部署只有
 // 账号级密码）。文件损坏则报错——这时宁可导出失败，也不能悄悄回落到错的密码。
 func (s *Store) Load() (map[string]Entry, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	f, err := s.load()
 	if err != nil {
 		return nil, err
@@ -164,8 +161,11 @@ func (s *Store) load() (file, error) {
 
 // CheckWritable 在建机前确认密码库写得进去：真建完才发现写不进去，密码就只留在内存里了。
 func (s *Store) CheckWritable() error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	unlock, err := s.lock()
+	if err != nil {
+		return fmt.Errorf("锁定密码库 %s: %w", s.path, err)
+	}
+	defer unlock()
 	f, err := s.load()
 	if err != nil {
 		return err
@@ -176,11 +176,14 @@ func (s *Store) CheckWritable() error {
 // RecordCreated 把建机产物落库：generated 是"节点名 → 凭据"，created 里每台节点按
 // 账号 / 实例 ID 入库；没建出来的（不在 created 里）不入库。
 func (s *Store) RecordCreated(created []fleet.ServerJSON, generated map[string]Entry) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if len(generated) == 0 || len(created) == 0 {
 		return nil
 	}
+	unlock, err := s.lock()
+	if err != nil {
+		return fmt.Errorf("锁定密码库 %s: %w", s.path, err)
+	}
+	defer unlock()
 	f, err := s.load()
 	if err != nil {
 		return err
@@ -202,14 +205,17 @@ func (s *Store) RecordCreated(created []fleet.ServerJSON, generated map[string]E
 // ForgetAll 删掉一批节点的凭据记录（节点已销毁）；本就没有的静默跳过，密码库文件
 // 还不存在时什么都不做（不会为了清理而建出一个空库）。
 func (s *Store) ForgetAll(targets []fleet.Target) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	if len(targets) == 0 {
 		return nil
 	}
 	if _, err := os.Stat(s.path); errors.Is(err, os.ErrNotExist) {
 		return nil
 	}
+	unlock, err := s.lock()
+	if err != nil {
+		return fmt.Errorf("锁定密码库 %s: %w", s.path, err)
+	}
+	defer unlock()
 	f, err := s.load()
 	if err != nil {
 		return err
@@ -227,6 +233,9 @@ func (s *Store) ForgetAll(targets []fleet.Target) error {
 	return s.save(f)
 }
 
+// ErrEmergencyOutput 表示落库失败后，备用输出也没有完整写出。
+var ErrEmergencyOutput = errors.New("应急输出失败")
+
 // RecordOrPrint 建机之后把随机密码落库。落库失败时这些密码只存在于当前进程的内存里，
 // 节点一旦让出就再也登不进——所以先把它们原样打到 emergency（通常是 stderr）再报错。
 func (s *Store) RecordOrPrint(created []fleet.ServerJSON, generated map[string]Entry, emergency io.Writer) error {
@@ -234,10 +243,14 @@ func (s *Store) RecordOrPrint(created []fleet.ServerJSON, generated map[string]E
 	if err == nil || emergency == nil {
 		return err
 	}
-	fmt.Fprintf(emergency, "\n密码库写入失败（%v）！以下节点的密码只显示这一次，请立即保存：\n", err)
+	if _, writeErr := fmt.Fprintf(emergency, "\n密码库写入失败（%v）！以下节点的密码只显示这一次，请立即保存：\n", err); writeErr != nil {
+		return errors.Join(err, ErrEmergencyOutput, writeErr)
+	}
 	for _, sv := range created {
 		if e, ok := generated[sv.Name]; ok {
-			fmt.Fprintf(emergency, "  %s\t%s\tuser=%s\tpassword=%s\n", Key(sv.Account, sv.ID), sv.Name, e.User, e.Password)
+			if _, writeErr := fmt.Fprintf(emergency, "  %s\t%s\tuser=%s\tpassword=%s\n", Key(sv.Account, sv.ID), sv.Name, e.User, e.Password); writeErr != nil {
+				return errors.Join(err, ErrEmergencyOutput, writeErr)
+			}
 		}
 	}
 	return err
@@ -249,12 +262,8 @@ func (s *Store) save(f file) error {
 	if err != nil {
 		return fmt.Errorf("编码密码库: %w", err)
 	}
-	tmp := s.path + ".tmp"
-	if err := os.WriteFile(tmp, append(data, '\n'), 0o600); err != nil {
+	if err := privatefile.Write(s.path, append(data, '\n')); err != nil {
 		return fmt.Errorf("写入密码库 %s: %w", s.path, err)
-	}
-	if err := os.Rename(tmp, s.path); err != nil {
-		return fmt.Errorf("替换密码库 %s: %w", s.path, err)
 	}
 	return nil
 }

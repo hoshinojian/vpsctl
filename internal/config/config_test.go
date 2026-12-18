@@ -246,3 +246,18 @@ func TestAccountCredKey(t *testing.T) {
 		}
 	}
 }
+
+func TestSaveExistingFile(t *testing.T) {
+	path := writeAccounts(t, validJSON, 0644)
+	f, _, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Save(path, f); err != nil {
+		t.Fatal(err)
+	}
+	_, warn, err := Load(path)
+	if err != nil || len(warn) > 0 {
+		t.Fatalf("再次保存后仍告警 %v, err=%v", warn, err)
+	}
+}

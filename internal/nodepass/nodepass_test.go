@@ -5,7 +5,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -243,5 +245,42 @@ func TestRecordOrPrintDumpsPasswordsOnFailure(t *testing.T) {
 	// 没有应急输出口时只报错，不 panic
 	if err := Open(filepath.Join(dir, "missing", FileName)).RecordOrPrint(created, generated, nil); err == nil {
 		t.Error("落库失败应报错")
+	}
+}
+
+func TestEmergencyOutputFailure(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	err = Open(filepath.Join(t.TempDir(), "missing", FileName)).RecordOrPrint([]fleet.ServerJSON{{Account: "team", ID: "1", Name: "test"}}, map[string]Entry{"test": {User: "root", Password: "placeholder"}}, w)
+	if err == nil || !strings.Contains(err.Error(), "应急输出") {
+		t.Fatalf("不能把失败的应急输出报告为已写出: %v", err)
+	}
+}
+
+func TestConcurrentStores(t *testing.T) {
+	path := filepath.Join(t.TempDir(), FileName)
+	const n = 20
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range n {
+		wg.Go(func() {
+			s := Open(path)
+			<-start
+			if err := s.RecordCreated([]fleet.ServerJSON{{Account: "a", Name: "node", ID: strconv.Itoa(i)}}, map[string]Entry{"node": {User: "root", Password: "placeholder"}}); err != nil {
+				t.Errorf("并发写入: %v", err)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	entries, err := Open(path).Load()
+	if err != nil || len(entries) != n {
+		t.Fatalf("应保留 %d 条, 实际 %d, err=%v", n, len(entries), err)
 	}
 }

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hoshinojian/vpsctl/internal/privatefile"
 	"github.com/hoshinojian/vpsctl/internal/provider"
 )
 
@@ -40,16 +41,16 @@ func (a Account) Credentials() provider.Credentials {
 // 时两条的值相同，列举节点靠它归并成一份。凭据不全（没有 token、密钥对也不完整）返回
 // 空串，调用方视为身份未知、不参与归并。
 func (a Account) CredKey() string {
-	h := sha256.New()
+	var sum [sha256.Size]byte
 	switch {
 	case a.Token != "":
-		fmt.Fprintf(h, "%s\x00token\x00%s", a.Provider, a.Token)
+		sum = sha256.Sum256([]byte(a.Provider + "\x00token\x00" + a.Token))
 	case a.AccessKey != "" && a.SecretKey != "":
-		fmt.Fprintf(h, "%s\x00keypair\x00%s\x00%s", a.Provider, a.AccessKey, a.SecretKey)
+		sum = sha256.Sum256([]byte(a.Provider + "\x00keypair\x00" + a.AccessKey + "\x00" + a.SecretKey))
 	default:
 		return ""
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(sum[:])
 }
 
 // File 是 accounts.json 的顶层结构。
@@ -150,7 +151,7 @@ func Save(path string, f *File) error {
 		return fmt.Errorf("编码配置: %w", err)
 	}
 	data = append(data, '\n')
-	return os.WriteFile(path, data, 0o600)
+	return privatefile.Write(path, data)
 }
 
 func permWarnings(path string) []string {
