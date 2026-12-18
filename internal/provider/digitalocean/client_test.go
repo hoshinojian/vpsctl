@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -396,5 +397,47 @@ func TestRebuildAndResize(t *testing.T) {
 	}
 	if got["type"] != "resize" || got["size"] != "s-2vcpu-2gb" || got["disk"] != true {
 		t.Errorf("resize body = %v", got)
+	}
+}
+
+func TestCreateUncertainResponse(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		reply func(http.ResponseWriter)
+	}{
+		{"503", func(w http.ResponseWriter) { w.WriteHeader(http.StatusServiceUnavailable) }},
+		{"断连", func(http.ResponseWriter) { panic(http.ErrAbortHandler) }},
+		{"传输截断", func(w http.ResponseWriter) {
+			w.Header().Set("Content-Length", "1024")
+			writeJSON(w, http.StatusAccepted, map[string]any{"droplet": map[string]any{"id": 17, "name": "n"}})
+		}},
+		{"缺少实例", func(w http.ResponseWriter) { writeJSON(w, http.StatusAccepted, struct{}{}) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { calls.Add(1); tc.reply(w) }))
+			_, err := c.Create(t.Context(), provider.CreateRequest{Name: "n"})
+			if !errors.Is(err, provider.ErrOutcomeUnknown) || !strings.Contains(err.Error(), "结果未知") || calls.Load() != 1 {
+				t.Fatalf("提交 %d 次, err=%v", calls.Load(), err)
+			}
+			var apiErr *APIError
+			if tc.name == "503" && (!errors.As(err, &apiErr) || apiErr.Status != 503) {
+				t.Fatalf("需保留 HTTP 错误: %v", err)
+			}
+		})
+	}
+}
+func TestCreateRetriesExplicitRateLimit(t *testing.T) {
+	var calls atomic.Int32
+	c := newTestClient(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) == 1 {
+			w.WriteHeader(http.StatusTooManyRequests)
+			return
+		}
+		writeJSON(w, http.StatusAccepted, map[string]any{"droplet": testDroplet(17)})
+	}))
+	got, err := c.Create(t.Context(), provider.CreateRequest{Name: "node-17"})
+	if err != nil || got.ID != "17" || calls.Load() != 2 {
+		t.Fatalf("提交 %d 次, id=%s, err=%v", calls.Load(), got.ID, err)
 	}
 }

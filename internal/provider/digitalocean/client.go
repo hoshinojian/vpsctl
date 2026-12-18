@@ -87,7 +87,7 @@ func (e *APIError) Error() string {
 }
 
 // do 发送请求并解析 JSON 响应；out 非 nil 且响应非 204 时解码。
-// 429 与 5xx、网络错误按退避重试，最多 maxRetries 次。
+// 429 按退避重试。POST 可能已被受理，遇到网络错误或 5xx 时禁止重放。
 func (c *Client) do(ctx context.Context, method, path string, body any, out any) error {
 	var payload []byte
 	if body != nil {
@@ -113,6 +113,9 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		}
 		resp, err := c.http.Do(req)
 		if err != nil {
+			if method == http.MethodPost {
+				return uncertainPost(path, err)
+			}
 			if ctx.Err() != nil {
 				return err
 			}
@@ -124,12 +127,15 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 		}
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 			if out != nil && resp.StatusCode != http.StatusNoContent {
-				if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-					resp.Body.Close()
-					return fmt.Errorf("%s %s: 解码响应: %w", method, path, err)
-				}
+				err = decodeResponse(resp.Body, out)
 			}
-			resp.Body.Close()
+			_ = resp.Body.Close()
+			if err != nil {
+				if method == http.MethodPost {
+					return uncertainPost(path, err)
+				}
+				return fmt.Errorf("%s %s: 解码响应: %w", method, path, err)
+			}
 			return nil
 		}
 		apiErr := &APIError{
@@ -139,13 +145,35 @@ func (c *Client) do(ctx context.Context, method, path string, body any, out any)
 			Body:       readSnippet(resp.Body),
 			RetryAfter: resp.Header.Get("Retry-After"),
 		}
-		resp.Body.Close()
+		_ = resp.Body.Close()
+		if method == http.MethodPost && apiErr.Status >= 500 {
+			return uncertainPost(path, apiErr)
+		}
 		if (apiErr.Status == http.StatusTooManyRequests || apiErr.Status >= 500) && attempt < c.maxRetries {
 			lastErr = apiErr
 			continue
 		}
 		return apiErr
 	}
+}
+
+func uncertainPost(path string, err error) error {
+	return fmt.Errorf("POST %s: %w，请先核对云端状态: %w", path, provider.ErrOutcomeUnknown, err)
+}
+
+// 解码出一个完整对象后仍需确认传输正常结束。
+func decodeResponse(r io.Reader, out any) error {
+	dec := json.NewDecoder(r)
+	if err := dec.Decode(out); err != nil {
+		return err
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errors.New("响应包含多份 JSON")
+	}
+	return nil
 }
 
 // retryDelay 计算第 attempt 次重试（从 1 计）前的等待时长。
@@ -221,6 +249,9 @@ func (c *Client) Create(ctx context.Context, req provider.CreateRequest) (provid
 	var pg dropletPage
 	if err := c.do(ctx, http.MethodPost, "/droplets", body, &pg); err != nil {
 		return provider.Server{}, err
+	}
+	if pg.Droplet.ID <= 0 || pg.Droplet.Name == "" {
+		return provider.Server{}, uncertainPost("/droplets", errors.New("缺少实例 ID 或名称"))
 	}
 	return c.toServer(pg.Droplet), nil
 }
@@ -316,6 +347,9 @@ func (c *Client) postAction(ctx context.Context, id string, body map[string]any)
 	var pg actionPage
 	if err := c.do(ctx, http.MethodPost, path, body, &pg); err != nil {
 		return provider.ActionRef{}, err
+	}
+	if pg.Action.ID <= 0 {
+		return provider.ActionRef{}, uncertainPost(path, errors.New("缺少动作 ID"))
 	}
 	return provider.ActionRef{ID: strconv.Itoa(pg.Action.ID)}, nil
 }

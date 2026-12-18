@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -366,5 +367,45 @@ func TestRequestFor(t *testing.T) {
 	}
 	if global := o.RequestFor(AccountClient{Name: "a2"}, "n3", "b1"); global.UserData != "global" {
 		t.Errorf("没有账号级置备时应回落到全局: %+v", global)
+	}
+}
+
+func TestCreateValidatesWholeBatchBeforeFirstRequest(t *testing.T) {
+	fp := &fakeProvider{}
+	o := opts(AccountClient{Name: "a1", Provider: fp}, AccountClient{Name: "a2", Provider: fp})
+	o.UserDataByNode = map[string]string{o.NamesFor("a2")[0]: "# 非 ASCII"}
+	if _, err := Create(t.Context(), o); err == nil || len(fp.creates) != 0 {
+		t.Fatalf("校验错误应拒绝整批: err=%v calls=%d", err, len(fp.creates))
+	}
+	if _, err := SelectClients(o.Clients, []string{"a1", "a1"}); err == nil {
+		t.Error("重复账号会创建同名机器")
+	}
+}
+
+func TestCancelledCreateDoesNotStartRequests(t *testing.T) {
+	fp := &fakeProvider{}
+	o := opts(AccountClient{Name: "a1", Provider: fp})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	res, err := Create(ctx, o)
+	if err != nil || len(fp.creates) != 0 || len(res.Errors) != o.Count {
+		t.Fatalf("已取消的批次仍调用了 provider: calls=%d err=%v", len(fp.creates), err)
+	}
+}
+
+func TestUncertainCreateJSON(t *testing.T) {
+	fp := &fakeProvider{createErr: map[string]error{
+		"vps-a1-sgp1-01": fmt.Errorf("create: %w", provider.ErrOutcomeUnknown),
+		"vps-a1-sgp1-02": errors.New("quota"),
+	}}
+	res, err := Create(t.Context(), opts(AccountClient{Name: "a1", Provider: fp}))
+	if err != nil || len(res.Errors) != 2 {
+		t.Fatalf("result=%+v err=%v", res, err)
+	}
+	for i, item := range res.Errors {
+		raw, err := json.Marshal(item)
+		if err != nil || strings.Contains(string(raw), `"outcome_unknown":true`) != (i == 0) || i == 1 && strings.Contains(string(raw), "outcome_unknown") {
+			t.Fatalf("error %d: %s, %v", i, raw, err)
+		}
 	}
 }

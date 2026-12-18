@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hoshinojian/vpsctl/internal/provider"
@@ -89,7 +90,12 @@ func SelectClients(clients []AccountClient, only []string) ([]AccountClient, err
 	}
 	sort.Strings(names)
 	out := make([]AccountClient, 0, len(only))
+	seen := make(map[string]bool, len(only))
 	for _, n := range only {
+		if seen[n] {
+			return nil, fmt.Errorf("--only 重复指定账号 %q", n)
+		}
+		seen[n] = true
 		c, ok := byName[n]
 		if !ok {
 			return nil, fmt.Errorf("账号 %q 不存在（可用: %s）", n, strings.Join(names, ", "))
@@ -140,31 +146,6 @@ func Plan(o Options) ([]PlanEntry, error) {
 		return nil, err
 	}
 	entries := make([]PlanEntry, 0, len(o.Clients))
-	// P75：user-data 按**字节**拦截非 ASCII（DO 链路 latin-1 roundtrip 二次编码
-	// 产生控制字符毁掉 cloud-init；合法 UTF-8 照样中招）。覆盖两条路，开工前全预检。
-	precheck := func() error {
-		for _, ac := range o.Clients {
-			uds := []string{o.UserData}
-			if ud, ok := o.UserDataByAccount[ac.Name]; ok {
-				uds = []string{ud}
-			}
-			// 按节点的 user-data 各查各的（同账号每台可能不一样，如随机密码）
-			for _, name := range o.NamesFor(ac.Name) {
-				if ud, ok := o.UserDataByNode[name]; ok {
-					uds = append(uds, ud)
-				}
-			}
-			for _, ud := range uds {
-				if err := checkASCII(ud, ac.Name); err != nil {
-					return err
-				}
-			}
-		}
-		return nil
-	}
-	if err := precheck(); err != nil {
-		return nil, err
-	}
 	for _, ac := range o.Clients {
 		entries = append(entries, PlanEntry{
 			Account:  ac.Name,
@@ -226,10 +207,11 @@ type ServerJSON struct {
 
 // ErrorJSON 是结果 JSON 中的单条失败。
 type ErrorJSON struct {
-	Account string `json:"account"`
-	Name    string `json:"name"`
-	Index   int    `json:"index"` // 账号内序号（含 StartIndex 偏移）
-	Error   string `json:"error"`
+	OutcomeUnknown bool   `json:"outcome_unknown,omitempty"`
+	Account        string `json:"account"`
+	Name           string `json:"name"`
+	Index          int    `json:"index"` // 账号内序号（含 StartIndex 偏移）
+	Error          string `json:"error"`
 }
 
 // Result 是批量创建的完整结果；部分失败时 created 与 errors 并存。
@@ -292,47 +274,54 @@ type acctOut struct {
 func createAccount(ctx context.Context, o Options, ac AccountClient, batch string) acctOut {
 	out := acctOut{}
 	names := o.NamesFor(ac.Name)
-	sem := make(chan struct{}, o.concurrency())
-	var mu sync.Mutex
+	// 按序号分配结果槽，工作协程数受单账号并发限制；取消后未开始的节点只记错误。
+	created := make([]ServerJSON, len(names))
+	failures := make([]error, len(names))
+	workers := min(len(names), o.concurrency())
 	var wg sync.WaitGroup
-	for idx, name := range names {
-		wg.Add(1)
-		go func(idx int, name string) {
-			defer wg.Done()
-			sem <- struct{}{}
-			defer func() { <-sem }()
-
-			s, err := ac.Provider.Create(ctx, o.RequestFor(ac, name, batch))
-			if err != nil {
-				mu.Lock()
-				out.errs = append(out.errs, ErrorJSON{
-					Account: ac.Name, Name: name, Index: o.startIndex() + idx, Error: err.Error(),
-				})
-				mu.Unlock()
-				return
-			}
-			if o.WaitTimeout > 0 {
-				ws, werr := waitForActive(ctx, ac.Provider, s.ID, o.WaitTimeout, o.pollEvery())
-				if werr != nil {
-					mu.Lock()
-					out.errs = append(out.errs, ErrorJSON{
-						Account: ac.Name, Name: name, Index: o.startIndex() + idx,
-						Error: fmt.Sprintf("节点已创建（ID %s）但未就绪: %v", s.ID, werr),
-					})
-					mu.Unlock()
+	var next atomic.Int64
+	for range workers {
+		wg.Go(func() {
+			for {
+				i := int(next.Add(1)) - 1
+				if i >= len(names) {
+					return
 				}
-				if ws.ID != "" {
-					s = ws
+				if err := ctx.Err(); err != nil {
+					failures[i] = err
+					continue
 				}
+				s, err := ac.Provider.Create(ctx, o.RequestFor(ac, names[i], batch))
+				if err != nil {
+					failures[i] = err
+					continue
+				}
+				if o.WaitTimeout > 0 {
+					ws, werr := waitForActive(ctx, ac.Provider, s.ID, o.WaitTimeout, o.pollEvery())
+					if werr != nil {
+						failures[i] = fmt.Errorf("节点已创建（ID %s）但未就绪: %w", s.ID, werr)
+					}
+					if ws.ID != "" {
+						s = ws
+					}
+				}
+				created[i] = ToServerJSON(s)
+				created[i].SSHPort = o.SSHPort
 			}
-			mu.Lock()
-			sj := ToServerJSON(s)
-			sj.SSHPort = o.SSHPort // 建机注入的 sshd 端口不是提供商属性，由本层回填
-			out.created = append(out.created, sj)
-			mu.Unlock()
-		}(idx, name)
+		})
 	}
 	wg.Wait()
+	for i, err := range failures {
+		if err != nil {
+			out.errs = append(out.errs, ErrorJSON{
+				Account: ac.Name, Name: names[i], Index: o.startIndex() + i, Error: err.Error(),
+				OutcomeUnknown: errors.Is(err, provider.ErrOutcomeUnknown),
+			})
+		}
+		if err == nil || created[i].ID != "" {
+			out.created = append(out.created, created[i])
+		}
+	}
 	return out
 }
 
@@ -342,37 +331,34 @@ func waitForActive(ctx context.Context, p provider.Provider, id string, timeout,
 	if every <= 0 {
 		every = 5 * time.Second
 	}
-	deadline := time.Now().Add(timeout)
+	wait, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var last provider.Server
 	var lastErr error
-	for {
-		s, err := p.Get(ctx, id)
+	for wait.Err() == nil {
+		s, err := p.Get(wait, id)
+		if wait.Err() != nil {
+			break
+		}
 		if err == nil {
-			last, lastErr = s, nil
+			last = s
 			if s.Status == "active" && s.IPv4Public != "" {
 				return s, nil
 			}
-		} else {
-			lastErr = err
 		}
-		if ctx.Err() != nil {
-			return last, ctx.Err()
-		}
-		d := min(every, time.Until(deadline))
-		if d <= 0 {
-			if lastErr != nil {
-				return last, lastErr
-			}
-			return last, fmt.Errorf("等待 %v 超时（状态 %q）", timeout, last.Status)
-		}
-		t := time.NewTimer(d)
+		lastErr = err
 		select {
-		case <-ctx.Done():
-			t.Stop()
-			return last, ctx.Err()
-		case <-t.C:
+		case <-wait.Done():
+		case <-time.After(every):
 		}
 	}
+	if ctx.Err() != nil {
+		return last, ctx.Err()
+	}
+	if lastErr != nil {
+		return last, fmt.Errorf("等待 %v 超时，最近查询失败: %w", timeout, lastErr)
+	}
+	return last, fmt.Errorf("等待 %v 超时（状态 %q）: %w", timeout, last.Status, wait.Err())
 }
 
 // ToServerJSON 把提供商统一视图转为结果 JSON 形态（create 结果、list 子命令与管理台的
@@ -406,6 +392,23 @@ func (o Options) validate() error {
 	}
 	if o.Region == "" || o.Size == "" || o.Image == "" {
 		return errors.New("fleet: region/size/image 均必填")
+	}
+	// P75：计划和实际创建必须在首个请求之前校验整批 user-data。
+	for _, ac := range o.Clients {
+		ud, ok := o.UserDataByAccount[ac.Name]
+		if !ok {
+			ud = o.UserData
+		}
+		if err := checkASCII(ud, ac.Name); err != nil {
+			return err
+		}
+		if len(o.UserDataByNode) > 0 {
+			for _, name := range o.NamesFor(ac.Name) {
+				if err := checkASCII(o.UserDataByNode[name], ac.Name); err != nil {
+					return err
+				}
+			}
+		}
 	}
 	return nil
 }

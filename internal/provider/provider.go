@@ -5,12 +5,16 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/http"
 	"slices"
 	"time"
 )
+
+// ErrOutcomeUnknown 表示云端可能已受理写请求，核对清单前不可重放。
+var ErrOutcomeUnknown = errors.New("提交结果未知")
 
 // 电源动作类型（各提供商语义对齐）。
 const (
