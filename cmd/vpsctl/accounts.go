@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"os"
 	"strings"
-	"text/tabwriter"
 
 	"github.com/hoshinojian/vpsctl/internal/config"
 	"github.com/hoshinojian/vpsctl/internal/fleet"
@@ -45,8 +44,8 @@ func accountsList(args []string) error {
 	if err != nil {
 		return err
 	}
-	tw := tabwriter.NewWriter(os.Stdout, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "名称\t提供商\tSSH用户\t密码\t备注")
+	tw := newOutputTable(os.Stdout)
+	tw.printf("名称\t提供商\tSSH用户\t密码\t备注\n")
 	// 凭据相同的账号条目里靠后的是别名，节点并入靠前那条——这里注明，免得看着像漏列
 	alias := credentialAliases(cfg.Accounts)
 	for _, a := range cfg.Accounts {
@@ -62,9 +61,9 @@ func accountsList(args []string) error {
 		if primary, ok := alias[a.Name]; ok {
 			note = "与 " + primary + " 同凭据，节点并入 " + primary
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\n", a.Name, a.Provider, user, pw, note)
+		tw.printf("%s\t%s\t%s\t%s\t%s\n", a.Name, a.Provider, user, pw, note)
 	}
-	return tw.Flush()
+	return tw.flush()
 }
 
 // credentialAliases 找出凭据相同的账号条目里靠后的那些（"别名 → 靠前那条账号名"），

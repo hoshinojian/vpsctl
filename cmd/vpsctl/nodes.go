@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"flag"
 	"fmt"
 	"os"
@@ -20,7 +19,8 @@ import (
 // nodeEntry 是 list 输出的单台节点（在结果 JSON 形态上补 provider 名）。
 type nodeEntry struct {
 	fleet.ServerJSON
-	Provider string `json:"provider"`
+	Provider       string `json:"provider"`
+	AccountAliasOf string `json:"account_alias_of,omitempty"`
 }
 
 type nodeError struct {
@@ -47,14 +47,14 @@ func runNodeList(args []string) error {
 	tag := fs.String("tag", "", "只保留含该 tag 的节点（如 batch:20260908T120000Z）")
 	status := fs.String("status", "", "只保留该状态的节点（active/new/off…）")
 	output := fs.String("output", "", "结果 JSON 另存路径（stdout 始终输出）")
-	if err := fs.Parse(args); err != nil {
+	if err := parseAccountFlags(fs, args); err != nil {
 		return err
 	}
 	if *format != "json" && *format != "nms" {
 		return fmt.Errorf("未知格式 %q（可选 json | nms）", *format)
 	}
 
-	cfg, cfgPath, err := loadAccounts(*accounts)
+	cfg, cfgPath, err := loadOutputAccounts(*accounts, *output)
 	if err != nil {
 		return err
 	}
@@ -77,11 +77,20 @@ func runNodeList(args []string) error {
 	case "nms":
 		return printNMS(ctx, cfgPath, cfg, entries, *output, !*noCheckSSH, *sshPort)
 	default:
+		annotateAliases(entries, cfg.Accounts)
 		res := listResult{Droplets: entries}
 		for _, e := range errs {
 			res.Errors = append(res.Errors, nodeError{Account: e.Account, Error: e.Error})
 		}
 		return printJSON(res, *output)
+	}
+}
+
+// -only 选中别名时仍保留该名字供后续操作，只补充同凭据的首选账号名供跨池盘点。
+func annotateAliases(entries []nodeEntry, accounts []config.Account) {
+	aliases := credentialAliases(accounts)
+	for i := range entries {
+		entries[i].AccountAliasOf = aliases[entries[i].Account]
 	}
 }
 
@@ -217,23 +226,14 @@ func printNMS(ctx context.Context, cfgPath string, cfg *config.File, entries []n
 	if len(keep) == 0 {
 		fmt.Fprintln(os.Stderr, "没有可导出的节点")
 	}
-	if output != "" {
-		fmt.Fprintln(os.Stderr, "注意: 导出文件含明文 SSH 密码，已按 600 权限写入，勿提交进任何仓库")
-	}
-
 	payload := nms.Payload{Nodes: nms.Nodes(keep, accts, sshPort, nodePass)}
-	data, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
+	if err := printJSON(payload, output); err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	if _, err := os.Stdout.Write(data); err != nil {
-		return err
+	if output != "" {
+		fmt.Fprintln(os.Stderr, "注意: 导出包含明文 SSH 密码，请妥善保管，勿提交进任何仓库")
 	}
-	if output == "" {
-		return nil
-	}
-	return os.WriteFile(output, data, 0o600)
+	return nil
 }
 
 // nodePassword 取一台节点导出载荷时该用的凭据：建机时生成的随机密码优先，没有记录

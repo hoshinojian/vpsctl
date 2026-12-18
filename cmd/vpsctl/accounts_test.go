@@ -22,9 +22,17 @@ func accountsListOutput(t *testing.T, path string) string {
 	}
 	os.Stdout = w
 	listErr := accountsList([]string{"-accounts", path})
-	w.Close()
 	os.Stdout = old
-	out, _ := io.ReadAll(r)
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	out, err := io.ReadAll(r)
+	if closeErr := r.Close(); closeErr != nil {
+		t.Error(closeErr)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
 	if listErr != nil {
 		t.Fatalf("accounts list: %v", listErr)
 	}
@@ -55,5 +63,21 @@ func TestAccountsListNotesAlias(t *testing.T) {
 	}
 	if strings.Contains(out, "\tpw\t") || strings.Contains(out, "\tt\t") {
 		t.Errorf("不得输出密码或 token 明文: %q", out)
+	}
+}
+
+func TestTableReportsWriteFailure(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	tw := newOutputTable(w)
+	tw.printf("ID\\tname\\n")
+	if err := tw.flush(); err == nil {
+		t.Fatal("输出管道关闭时需报错")
 	}
 }
