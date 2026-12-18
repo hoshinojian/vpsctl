@@ -51,26 +51,44 @@ func SelectByIDs(servers []provider.Server, ids []string) ([]Target, error) {
 // （AliasOf）。同一朵云账号配了几条时节点只记在靠前那条名下，但 --ids 写别名同样认，
 // 操作照用户写的账号名执行——建机时按账号名记下的随机密码只在那个名字下找得到。
 func SelectByIDsIn(servers []provider.Server, ids []string, aliasOf map[string]string) ([]Target, error) {
-	known := make(map[string]Target, len(servers))
+	known := make(map[Target]bool, len(servers))
 	for _, s := range servers {
-		known[s.Account+"/"+s.ID] = Target{Account: s.Account, ID: s.ID}
-	}
-	for alias, primary := range aliasOf {
-		for _, s := range servers {
-			if s.Account == primary {
-				known[alias+"/"+s.ID] = Target{Account: alias, ID: s.ID}
-			}
-		}
+		known[Target{Account: s.Account, ID: s.ID}] = true
 	}
 	out := make([]Target, 0, len(ids))
 	for _, key := range ids {
-		t, ok := known[key]
-		if !ok {
+		account, id, ok := strings.Cut(key, "/")
+		t := Target{Account: account, ID: id}
+		if !ok || !known[t.primary(aliasOf)] {
 			return nil, fmt.Errorf("目标 %q 不存在（格式应为 account/id，可用 list 查询）", key)
 		}
 		out = append(out, t)
 	}
 	return out, nil
+}
+
+func (t Target) primary(aliases map[string]string) Target {
+	if a, ok := aliases[t.Account]; ok {
+		t.Account = a
+	}
+	return t
+}
+
+// ValidateTargets 在台数确认和操作前检查同一实例只出现一次。保留用户选定的账号名。
+func ValidateTargets(clients []AccountClient, targets []Target) error {
+	aliases := AliasOf(clients)
+	seen := make(map[Target]bool, len(targets))
+	for _, t := range targets {
+		if strings.TrimSpace(t.Account) == "" || strings.TrimSpace(t.ID) == "" {
+			return errors.New("目标账号和 ID 必填")
+		}
+		key := t.primary(aliases)
+		if seen[key] {
+			return fmt.Errorf("目标 %s/%s 重复（含同凭据账号别名），整批未执行", t.Account, t.ID)
+		}
+		seen[key] = true
+	}
+	return nil
 }
 
 // ListingClients 返回"用来列举"的客户端：凭据身份（CredKey）相同的账号条目只保留顺序里
@@ -153,20 +171,6 @@ type DeleteOptions struct {
 	Poll          time.Duration // 轮询间隔（默认 2s）
 }
 
-func (o DeleteOptions) wait() time.Duration {
-	if o.Wait <= 0 {
-		return 120 * time.Second
-	}
-	return o.Wait
-}
-
-func (o DeleteOptions) poll() time.Duration {
-	if o.Poll <= 0 {
-		return 2 * time.Second
-	}
-	return o.Poll
-}
-
 // DeleteBatch 并发删除多台；ShutdownFirst 时先优雅关机并等待，
 // 未在时限内完成则该台不删（宁可漏删，不可误删）。
 func DeleteBatch(ctx context.Context, clients []AccountClient, targets []Target, o DeleteOptions) []OpResult {
@@ -183,7 +187,7 @@ func DeleteBatch(ctx context.Context, clients []AccountClient, targets []Target,
 				return
 			}
 			if o.ShutdownFirst {
-				if err := gracefulShutdownWait(ctx, p, t.ID, o.wait(), o.poll()); err != nil {
+				if err := gracefulShutdownWait(ctx, p, t.ID, ActionWait{Wait: o.Wait, Poll: o.Poll}); err != nil {
 					res[i] = OpResult{Account: t.Account, ID: t.ID, Error: err.Error()}
 					return
 				}
@@ -201,32 +205,17 @@ func DeleteBatch(ctx context.Context, clients []AccountClient, targets []Target,
 
 // gracefulShutdownWait 发起优雅关机并轮询至完成；任何失败都返回带"未删除"
 // 后缀的错误，语义上保证调用方不会继续删除。
-func gracefulShutdownWait(ctx context.Context, p provider.Provider, id string, wait, poll time.Duration) error {
-	ref, err := p.Power(ctx, id, provider.Shutdown)
+func gracefulShutdownWait(ctx context.Context, p provider.Provider, id string, w ActionWait) error {
+	wait, cancel := context.WithTimeout(ctx, w.wait())
+	defer cancel()
+	ref, err := p.Power(wait, id, provider.Shutdown)
 	if err != nil {
 		return fmt.Errorf("发起关机失败，未删除: %w", err)
 	}
-	deadline := time.Now().Add(wait)
-	for {
-		status, err := p.ActionStatus(ctx, ref)
-		if err != nil {
-			return fmt.Errorf("查询关机状态失败，未删除: %w", err)
-		}
-		switch status {
-		case "completed":
-			return nil
-		case "errored":
-			return fmt.Errorf("关机失败（provider 报 errored），未删除")
-		}
-		if !time.Now().Before(deadline) {
-			return fmt.Errorf("关机超时（>%v），未删除", wait)
-		}
-		select {
-		case <-ctx.Done():
-			return fmt.Errorf("已取消，未删除")
-		case <-time.After(poll):
-		}
+	if err := waitActionCompleted(wait, p, ref, w); err != nil {
+		return fmt.Errorf("关机未完成，未删除: %w", err)
 	}
+	return nil
 }
 
 // waitGoneMinPoll 是等待消失的轮询间隔下限：DO 删除为异步、list 最终一致，
@@ -292,15 +281,20 @@ func WaitGone(ctx context.Context, clients []AccountClient, targets []Target, o 
 		}
 	}
 	deadline := now().Add(o.Timeout)
+	wait, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
 	var lastErr error
-	for {
+	for wait.Err() == nil && now().Before(deadline) {
 		remaining := 0
 		for _, acct := range accounts {
 			ids := pending[acct]
 			if len(ids) == 0 {
 				continue // 该账号已全部消失，不再查询
 			}
-			servers, err := provs[acct].List(ctx)
+			servers, err := provs[acct].List(wait)
+			if wait.Err() != nil || !now().Before(deadline) {
+				break
+			}
 			if err != nil {
 				lastErr = fmt.Errorf("账号 %s 查询节点失败: %w", acct, err)
 				remaining += len(ids)
@@ -317,21 +311,32 @@ func WaitGone(ctx context.Context, clients []AccountClient, targets []Target, o 
 			}
 			remaining += len(ids)
 		}
+		if wait.Err() != nil || !now().Before(deadline) {
+			break
+		}
 		if remaining == 0 {
 			return nil
 		}
-		if !now().Before(deadline) {
-			msg := fmt.Sprintf("等待 %v 超时，仍有 %d 台未从 list 消失（DO 删除为异步，可稍后 list 复查或加长 --wait-gone）: %s",
-				o.Timeout, remaining, joinPending(pending, accounts))
-			if lastErr != nil {
-				msg += fmt.Sprintf("（期间最近一次查询失败: %v）", lastErr)
+		if err := sleep(wait, min(poll, deadline.Sub(now()))); err != nil {
+			if wait.Err() != nil {
+				break
 			}
-			return errors.New(msg)
-		}
-		if err := sleep(ctx, poll); err != nil {
 			return fmt.Errorf("等待消失被取消: %w", err)
 		}
 	}
+	if ctx.Err() != nil {
+		return fmt.Errorf("等待消失被取消: %w", ctx.Err())
+	}
+	remaining := 0
+	for _, ids := range pending {
+		remaining += len(ids)
+	}
+	msg := fmt.Sprintf("等待 %v 超时，仍有 %d 台未确认消失（可稍后 list 复查或加长 --wait-gone）: %s",
+		o.Timeout, remaining, joinPending(pending, accounts))
+	if lastErr != nil {
+		msg += fmt.Sprintf("（期间最近一次查询失败: %v）", lastErr)
+	}
+	return fmt.Errorf("%s: %w", msg, context.DeadlineExceeded)
 }
 
 // joinPending 把未消失目标按账号序拼成 "account/id" 逗号串（错误信息用）。

@@ -29,7 +29,7 @@ func ProbeSSHAll(ctx context.Context, hosts []string, port int, timeout time.Dur
 			d := net.Dialer{Timeout: timeout}
 			conn, err := d.DialContext(ctx, "tcp", net.JoinHostPort(h, strconv.Itoa(port)))
 			if conn != nil {
-				conn.Close()
+				_ = conn.Close()
 			}
 			mu.Lock()
 			defer mu.Unlock()

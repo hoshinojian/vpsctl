@@ -12,18 +12,23 @@ func TestProbeSSHAll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer func() { _ = ln.Close() }()
 	go func() {
 		c, _ := ln.Accept()
 		if c != nil {
-			c.Close()
+			_ = c.Close()
 		}
 	}()
 	openPort := ln.Addr().(*net.TCPAddr).Port
 
-	closed, _ := net.Listen("tcp", "127.0.0.1:0")
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	closedPort := closed.Addr().(*net.TCPAddr).Port
-	closed.Close() // 立刻关闭，连接应被拒
+	if err := closed.Close(); err != nil {
+		t.Fatal(err)
+	} // 立刻关闭，连接应被拒
 
 	got := ProbeSSHAll(context.Background(), []string{"127.0.0.1"}, openPort, 2*time.Second)
 	if got["127.0.0.1"] != nil {

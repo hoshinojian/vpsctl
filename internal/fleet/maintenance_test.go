@@ -37,11 +37,11 @@ type rebuilderProvider struct {
 	logins []string // "id@image@password"
 }
 
-func (f *rebuilderProvider) RebuildWithLogin(_ context.Context, id, image string, login provider.Login) (provider.ActionRef, error) {
+func (f *rebuilderProvider) RebuildWithLogin(ctx context.Context, id, image string, login provider.Login) (provider.ActionRef, error) {
 	f.mu.Lock()
 	f.logins = append(f.logins, id+"@"+image+"@"+login.Password)
 	f.mu.Unlock()
-	return f.fakeProvider.Rebuild(context.Background(), id, image)
+	return f.Rebuild(ctx, id, image)
 }
 
 // 需要重新下发凭据的提供商（轻量应用服务器）：重装要把该节点的密码带上；密码库里没有

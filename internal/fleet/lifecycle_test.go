@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/hoshinojian/vpsctl/internal/provider"
@@ -66,11 +67,9 @@ func TestPowerBatch(t *testing.T) {
 		t.Errorf("未知账号应失败: %+v", res[2])
 	}
 	got := append([]string(nil), fp.powerCalls...)
-	if len(got) != 2 || got[0] != "7:power_off" || got[1] != "8:power_off" {
-		// 并发提交顺序不定，排序比较
-		if !(got[0] == "8:power_off" && got[1] == "7:power_off") {
-			t.Errorf("powerCalls = %v", fp.powerCalls)
-		}
+	slices.Sort(got)
+	if !slices.Equal(got, []string{"7:power_off", "8:power_off"}) {
+		t.Errorf("powerCalls = %v", fp.powerCalls)
 	}
 }
 
@@ -236,7 +235,11 @@ func TestWaitGonePollClampedToMin(t *testing.T) {
 	if len(ck.slept) == 0 {
 		t.Fatal("应有轮询间隔")
 	}
-	for i, d := range ck.slept {
+	// 最后不足一个轮询间隔的等待只到截止，不再发请求。
+	if !ck.now.Equal(time.Unix(12, 0)) || c1.listCalls() != 3 {
+		t.Fatalf("超时边界: sleeps=%v calls=%d", ck.slept, c1.listCalls())
+	}
+	for i, d := range ck.slept[:len(ck.slept)-1] {
 		if d < 5*time.Second {
 			t.Errorf("第 %d 次间隔 %v < 5s，最终一致性下会误判超时", i, d)
 		}
@@ -350,4 +353,63 @@ func TestSelectByIDsAcceptsAlias(t *testing.T) {
 	if _, err := SelectByIDsIn(servers, []string{"team2-ci/9"}, alias); err == nil || !strings.Contains(err.Error(), "team2-ci/9") {
 		t.Errorf("别名下不存在的目标应报错: %v", err)
 	}
+}
+
+// 使用虚拟时间模拟卡在云端的请求，超时必须覆盖请求本身。
+type slowLifecycle struct{ *fakeProvider }
+
+func (p slowLifecycle) Get(ctx context.Context, id string) (provider.Server, error) {
+	select {
+	case <-ctx.Done():
+		return provider.Server{}, ctx.Err()
+	case <-time.After(time.Minute):
+		return provider.Server{ID: id, Status: "active", IPv4Public: "192.0.2.1"}, nil
+	}
+}
+func (p slowLifecycle) ActionStatus(ctx context.Context, _ provider.ActionRef) (string, error) {
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case <-time.After(time.Minute):
+		return "completed", nil
+	}
+}
+func (p slowLifecycle) List(ctx context.Context) ([]provider.Server, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(time.Minute):
+		return nil, nil
+	}
+}
+
+func TestLifecycleDeadlineCoversProviderCalls(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := slowLifecycle{&fakeProvider{}}
+		cs := []AccountClient{{Name: "a", Provider: p}}
+		start := time.Now()
+		if _, err := waitForActive(t.Context(), p, "7", time.Second, time.Second); err == nil || time.Since(start) != time.Second {
+			t.Errorf("建机等待 %v: %v", time.Since(start), err)
+		}
+		start = time.Now()
+		res := DeleteBatch(t.Context(), cs, tgt("a/7"), DeleteOptions{ShutdownFirst: true, Wait: time.Second})
+		if res[0].OK || len(p.deletes) > 0 || time.Since(start) != time.Second {
+			t.Errorf("关机等待 %v，超时不能继续删除: %v", time.Since(start), res)
+		}
+		start = time.Now()
+		if err := WaitGone(t.Context(), cs, tgt("a/7"), WaitGoneOptions{Timeout: time.Second}); err == nil || !strings.Contains(err.Error(), "a/7") || time.Since(start) != time.Second {
+			t.Errorf("删除等待 %v: %v", time.Since(start), err)
+		}
+	})
+}
+
+func TestActionWaitDeadlineBeforeNextPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fp := &fakeProvider{actionStatus: []string{"in-progress", "completed"}}
+		start := time.Now()
+		err := waitActionCompleted(t.Context(), fp, provider.ActionRef{}, ActionWait{Wait: time.Second, Poll: 10 * time.Second})
+		if err == nil || time.Since(start) != time.Second {
+			t.Errorf("超时后不能再查询: elapsed=%v err=%v", time.Since(start), err)
+		}
+	})
 }

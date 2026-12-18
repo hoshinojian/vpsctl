@@ -34,9 +34,13 @@ func (w ActionWait) poll() time.Duration {
 
 // waitActionCompleted 轮询动作至 completed；errored/超时/取消均报错。
 func waitActionCompleted(ctx context.Context, p provider.Provider, ref provider.ActionRef, w ActionWait) error {
-	deadline := time.Now().Add(w.wait())
-	for {
-		status, err := p.ActionStatus(ctx, ref)
+	wait, cancel := context.WithTimeout(ctx, w.wait())
+	defer cancel()
+	for wait.Err() == nil {
+		status, err := p.ActionStatus(wait, ref)
+		if wait.Err() != nil {
+			break
+		}
 		if err != nil {
 			return err
 		}
@@ -44,17 +48,17 @@ func waitActionCompleted(ctx context.Context, p provider.Provider, ref provider.
 		case "completed":
 			return nil
 		case "errored":
-			return fmt.Errorf("provider 报 errored")
-		}
-		if !time.Now().Before(deadline) {
-			return fmt.Errorf("等待超时（>%v）", w.wait())
+			return errors.New("provider 报 errored")
 		}
 		select {
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-wait.Done():
 		case <-time.After(w.poll()):
 		}
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return fmt.Errorf("等待 %v 超时: %w", w.wait(), wait.Err())
 }
 
 // LoginFor 按"账号 / 实例 ID"取该节点的登录凭据。重装时要重新下发密码的提供商
