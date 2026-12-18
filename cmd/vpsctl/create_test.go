@@ -8,12 +8,15 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"github.com/hoshinojian/vpsctl/internal/config"
 	"github.com/hoshinojian/vpsctl/internal/fleet"
+	"github.com/hoshinojian/vpsctl/internal/nodepass"
 	"github.com/hoshinojian/vpsctl/internal/provider"
 )
 
@@ -160,6 +163,7 @@ func newCreateFS(t *testing.T, args ...string) *flag.FlagSet {
 	t.Helper()
 	fs := flag.NewFlagSet("create", flag.ContinueOnError)
 	fs.Int("start-index", 1, "")
+	fs.Bool("dry-run", false, "")
 	if err := fs.Parse(args); err != nil {
 		t.Fatal(err)
 	}
@@ -262,5 +266,87 @@ func TestPrecheck(t *testing.T) {
 	if _, err := precheck(context.Background(), []fleet.AccountClient{{Name: "a1", Provider: bad}}, opts, "b1"); err == nil ||
 		!strings.Contains(err.Error(), "a1") || !strings.Contains(err.Error(), "库存不足") {
 		t.Errorf("预检不过应指认账号并带出原因: %v", err)
+	}
+}
+
+func TestDryRunNeverInventories(t *testing.T) {
+	fl := &fakeLister{err: errors.New("不应访问提供商")}
+	cl := []fleet.AccountClient{{Name: "a1", Provider: fl}}
+	n, err := resolveStartIndex(t.Context(), cl, newCreateFS(t, "--dry-run"), 1, "vps", "sgp1")
+	if err != nil || fl.calls != 0 || n != 1 {
+		t.Fatalf("n=%d calls=%d err=%v", n, fl.calls, err)
+	}
+}
+
+func TestCreateInvalidOptionsBeforeConfig(t *testing.T) {
+	for _, args := range [][]string{{"--dry-run", "--check"}, {"--count", "-1"}, {"--start-index", "0"}, {"--only", ", "}, {"--only", ""}} {
+		err := runCreate(append([]string{"--accounts", t.TempDir() + "/absent"}, args...))
+		if err == nil || !strings.Contains(err.Error(), args[0]) {
+			t.Errorf("%v 应在加载配置前拒绝: %v", args, err)
+		}
+	}
+}
+
+func TestFinishCreateOutputFailure(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, nodepass.FileName)
+	result := &fleet.Result{Created: []fleet.ServerJSON{{Account: "a", Name: "n", ID: "17"}}}
+	generated := map[string]nodepass.Entry{"n": {User: "root", Password: "placeholder"}}
+	if err := finishCreate(result, generated, path, dir); err == nil {
+		t.Fatal("输出到目录应报错")
+	}
+	saved, err := nodepass.Open(path).Load()
+	if err != nil || saved["a/17"].Password != generated["n"].Password {
+		t.Fatalf("输出失败也要保留已建节点的记录: %v", err)
+	}
+}
+
+func TestOutputProtectsLocalFiles(t *testing.T) {
+	for _, kind := range []string{"accounts", "new-store", "alias", "lock", "dangling"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			cfg := filepath.Join(dir, "accounts.json")
+			if err := config.Save(cfg, &config.File{Accounts: []config.Account{{Name: "team", Provider: "digitalocean", Token: "placeholder"}}}); err != nil {
+				t.Fatal(err)
+			}
+			path := cfg
+			switch kind {
+			case "lock":
+				path = nodepass.PathFor(cfg) + ".lock"
+			case "dangling":
+				path = filepath.Join(dir, "out")
+				if err := os.Symlink(nodepass.PathFor(cfg), path); err != nil {
+					t.Skipf("不支持符号链接: %v", err)
+				}
+			case "new-store":
+				path = nodepass.PathFor(cfg)
+			case "alias":
+				path = filepath.Join(dir, "alias")
+				if err := os.Link(cfg, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := runCreate([]string{"--accounts", cfg, "--region", "sgp1", "--size", "s", "--image", "img", "--dry-run", "--output", path})
+			if err == nil || !strings.Contains(err.Error(), "--output") {
+				t.Fatalf("输出覆盖本地文件应提前拒绝，实际 %v", err)
+			}
+		})
+	}
+}
+
+func TestOutputReplacesWidePermissions(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "out.json")
+	if err := os.WriteFile(path, nil, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := printJSON(struct{}{}, path); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm()&0077 != 0 {
+		t.Errorf("结果权限 %04o", fi.Mode().Perm())
 	}
 }

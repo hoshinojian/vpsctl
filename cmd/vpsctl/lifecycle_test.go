@@ -58,3 +58,13 @@ func TestOKTargetsOnlySuccessful(t *testing.T) {
 		t.Errorf("空结果等待集应为空: %+v", got)
 	}
 }
+
+func TestResolveRejectsRepeatedMachine(t *testing.T) {
+	p := &fakeLister{servers: []provider.Server{{ID: "7", Account: "main"}}}
+	clients := []fleet.AccountClient{{Name: "main", CredKey: "same", Provider: p}, {Name: "ci", CredKey: "same", Provider: p}}
+	for _, ids := range []string{"main/7,main/7", "ci/7,main/7", ",,"} {
+		if _, err := resolveTargets(t.Context(), clients, "", ids); err == nil {
+			t.Errorf("应拒绝 %q", ids)
+		}
+	}
+}

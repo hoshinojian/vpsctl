@@ -38,13 +38,13 @@ func runRebuild(args []string) error {
 	confirm := fs.Int("confirm", 0, "目标台数确认（不给则交互输入）")
 	wait := fs.Duration("wait", 0, "等待动作完成上限（默认 120s）")
 	output := fs.String("output", "", "结果 JSON 另存路径")
-	if err := fs.Parse(args); err != nil {
+	if err := parseAccountFlags(fs, args); err != nil {
 		return err
 	}
 	if *image == "" {
 		return errors.New("--image 必填（重装会清空磁盘，请确认镜像 slug）")
 	}
-	cfg, cfgPath, err := loadAccounts(*accounts)
+	cfg, cfgPath, err := loadOutputAccounts(*accounts, *output)
 	if err != nil {
 		return err
 	}
@@ -91,13 +91,13 @@ func runResize(args []string) error {
 	confirm := fs.Int("confirm", 0, "目标台数确认（不给则交互输入）")
 	wait := fs.Duration("wait", 0, "等待动作完成上限（默认 120s）")
 	output := fs.String("output", "", "结果 JSON 另存路径")
-	if err := fs.Parse(args); err != nil {
+	if err := parseAccountFlags(fs, args); err != nil {
 		return err
 	}
 	if *size == "" {
 		return errors.New("--size 必填（编排为 关机→改配→开机）")
 	}
-	cfg, _, err := loadAccounts(*accounts)
+	cfg, _, err := loadOutputAccounts(*accounts, *output)
 	if err != nil {
 		return err
 	}

@@ -39,6 +39,10 @@ func resolveTargets(ctx context.Context, clients []fleet.AccountClient, tag, ids
 	case tag == "" && idsCSV == "":
 		return nil, errors.New("需要 --tag 或 --ids 指定操作目标（可用 list 查看节点）")
 	}
+	ids := splitCSV(idsCSV)
+	if tag == "" && len(ids) == 0 {
+		return nil, errors.New("--ids 不能为空")
+	}
 	var servers []provider.Server
 	for _, ac := range fleet.ListingClients(clients) {
 		ss, err := ac.Provider.List(ctx)
@@ -47,10 +51,20 @@ func resolveTargets(ctx context.Context, clients []fleet.AccountClient, tag, ids
 		}
 		servers = append(servers, ss...)
 	}
+	var targets []fleet.Target
 	if tag != "" {
-		return fleet.SelectByTag(servers, tag), nil
+		targets = fleet.SelectByTag(servers, tag)
+	} else {
+		var err error
+		targets, err = fleet.SelectByIDsIn(servers, ids, fleet.AliasOf(clients))
+		if err != nil {
+			return nil, err
+		}
 	}
-	return fleet.SelectByIDsIn(servers, splitCSV(idsCSV), fleet.AliasOf(clients))
+	if err := fleet.ValidateTargets(clients, targets); err != nil {
+		return nil, err
+	}
+	return targets, nil
 }
 
 // confirmCount 交互式确认台数：--confirm 给了直接校验；否则从 stdin 读。
@@ -84,11 +98,11 @@ func runDelete(args []string) error {
 	shutdownFirst := fs.Bool("shutdown-first", false, "先优雅关机，关机未完成则不删（宁可漏删）")
 	waitGone := fs.Duration("wait-gone", 0, "删除发起后轮询等待目标从 list 消失，如 120s（DO 删除为异步，返回后 list 可能短暂仍见实例）；缺省 0 不等待")
 	output := fs.String("output", "", "结果 JSON 另存路径（stdout 始终输出）")
-	if err := fs.Parse(args); err != nil {
+	if err := parseAccountFlags(fs, args); err != nil {
 		return err
 	}
 
-	cfg, cfgPath, err := loadAccounts(*accounts)
+	cfg, cfgPath, err := loadOutputAccounts(*accounts, *output)
 	if err != nil {
 		return err
 	}
@@ -160,7 +174,7 @@ func runPower(args []string) error {
 	ids := fs.String("ids", "", "按 account/id 精确选目标，逗号分隔")
 	action := fs.String("action", "", "电源动作：off（硬断电）| on（开机）（必填）")
 	output := fs.String("output", "", "结果 JSON 另存路径（stdout 始终输出）")
-	if err := fs.Parse(args); err != nil {
+	if err := parseAccountFlags(fs, args); err != nil {
 		return err
 	}
 	var act string
@@ -173,7 +187,7 @@ func runPower(args []string) error {
 		return errors.New("--action 必填：off | on")
 	}
 
-	cfg, _, err := loadAccounts(*accounts)
+	cfg, _, err := loadOutputAccounts(*accounts, *output)
 	if err != nil {
 		return err
 	}

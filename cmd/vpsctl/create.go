@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	"github.com/hoshinojian/vpsctl/internal/config"
 	"github.com/hoshinojian/vpsctl/internal/fleet"
 	"github.com/hoshinojian/vpsctl/internal/nodepass"
+	"github.com/hoshinojian/vpsctl/internal/privatefile"
 	"github.com/hoshinojian/vpsctl/internal/provider"
 )
 
@@ -38,11 +40,20 @@ func runCreate(args []string) error {
 	noPassword := fs.Bool("no-password", false, "不注入密码（缺省给每台节点生成一个随机 root 密码，记入账号配置旁边的 node-passwords.json）")
 	allowBare := fs.Bool("allow-bare", false, "放行「不注入密码且无 user-data/ssh-keys」的裸机创建（缺省 fail-fast，防 P81 裸机交付）")
 	output := fs.String("output", "", "结果 JSON 另存路径（stdout 始终输出）")
-	if err := fs.Parse(args); err != nil {
+	if err := parseAccountFlags(fs, args); err != nil {
 		return err
 	}
 
-	cfg, cfgPath, err := loadAccounts(*accounts)
+	if *dryRun && *checkOnly {
+		return fmt.Errorf("--dry-run 与 --check 不能同时使用")
+	}
+	if *count < 1 {
+		return fmt.Errorf("--count 必须为正数")
+	}
+	if *start < 1 {
+		return fmt.Errorf("--start-index 必须为正数")
+	}
+	cfg, cfgPath, err := loadOutputAccounts(*accounts, *output)
 	if err != nil {
 		return err
 	}
@@ -94,6 +105,9 @@ func runCreate(args []string) error {
 		if err != nil {
 			return fmt.Errorf("读取 user-data: %w", err)
 		}
+		if strings.TrimSpace(string(b)) == "" {
+			return fmt.Errorf("--user-data 文件为空，未建机")
+		}
 		opts.UserData = string(b)
 	}
 	generated, err := injectPasswords(provisionParams{
@@ -106,9 +120,10 @@ func runCreate(args []string) error {
 	}
 
 	if *checkOnly {
-		ctxCheck, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-		res, err := precheck(ctxCheck, clients, &opts, fleet.BatchTag(time.Now()))
+		if _, err := fleet.Plan(opts); err != nil {
+			return err
+		}
+		res, err := precheck(ctx, clients, &opts, fleet.BatchTag(time.Now()))
 		if err != nil {
 			return err
 		}
@@ -126,10 +141,10 @@ func runCreate(args []string) error {
 		}, *output)
 	}
 
-	passwords := nodepass.Open(nodepass.PathFor(cfgPath))
+	path := nodepass.PathFor(cfgPath)
 	if len(generated) > 0 {
 		// 建机前先确认密码库写得进去：真建完才发现写不进去，密码就只留在本次进程的内存里了
-		if err := passwords.CheckWritable(); err != nil {
+		if err := nodepass.Open(path).CheckWritable(); err != nil {
 			return fmt.Errorf("密码库不可写，未建机: %w", err)
 		}
 	}
@@ -137,34 +152,38 @@ func runCreate(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := printJSON(res, *output); err != nil {
-		return err
+	return finishCreate(res, generated, path, *output)
+}
+
+// 已创建节点的凭据先入库，避免 stdout 断开或输出文件不可写时丢失记录。
+func finishCreate(res *fleet.Result, generated map[string]nodepass.Entry, path, output string) error {
+	recordErr := nodepass.Open(path).RecordOrPrint(res.Created, generated, os.Stderr)
+	if recordErr != nil {
+		recordErr = fmt.Errorf("节点已创建，但随机密码没能记入密码库: %w", recordErr)
+	} else if n := len(res.Created); len(generated) > 0 && n > 0 {
+		fmt.Fprintf(os.Stderr, "已为 %d 台节点生成随机密码并记入 %s（查看：vpsctl password --ids <账号/实例ID>）\n", n, path)
 	}
-	if err := passwords.RecordOrPrint(res.Created, generated, os.Stderr); err != nil {
-		return fmt.Errorf("节点已创建，但随机密码没能记入密码库（见上方输出，请立即保存）: %w", err)
-	}
-	if n := len(res.Created); len(generated) > 0 && n > 0 {
-		fmt.Fprintf(os.Stderr, "已为 %d 台节点生成随机 root 密码并记入 %s（查看：vpsctl password --ids <账号/实例ID>）\n", n, nodepass.PathFor(cfgPath))
-	}
+	outputErr := printJSON(res, output)
+	var batchErr error
 	if len(res.Errors) > 0 {
-		return fmt.Errorf("%d 台创建失败（部分节点可能已创建，详见上方 JSON）", len(res.Errors))
+		batchErr = fmt.Errorf("%d 台创建失败（部分节点可能已创建）", len(res.Errors))
 	}
-	return nil
+	return errors.Join(recordErr, outputErr, batchErr)
 }
 
 // resolveStartIndex 决定 create 的起始序号。用户显式给了 -start-index 则原样
-// 返回（覆盖语义，完全不盘点）；未显式给时对各选中账号盘点现有节点，取各账号
+// 返回；--dry-run 同样离线，缺省从 1 起号。其余情况对各选中账号盘点现有节点，取各账号
 // NextStartIndex 的 max 作全局起始——名字含 account 本不跨账号碰撞，避让的是
-// 同账号批间序号空洞。任一账号 List 失败即 fail-fast：学 webui 的静默回退会在
+// 同账号批间序号空洞。任一账号 List 失败即 fail-fast：静默回退会在
 // 既有节点上重名，NMS 以名字作节点 id 会整单拒绝。
 func resolveStartIndex(ctx context.Context, clients []fleet.AccountClient, fs *flag.FlagSet, explicit int, prefix, region string) (int, error) {
-	explicitSet := false
+	skipInventory := false
 	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "start-index" {
-			explicitSet = true
+		if f.Name == "start-index" || f.Name == "dry-run" && f.Value.String() == "true" {
+			skipInventory = true
 		}
 	})
-	if explicitSet {
+	if skipInventory {
 		return explicit, nil
 	}
 	if prefix == "" || region == "" {
@@ -257,7 +276,11 @@ func printJSON(v any, path string) error {
 	if path == "" {
 		return nil
 	}
-	return os.WriteFile(path, data, 0o600)
+	// 调用方显式指定的管道或设备（如 /dev/null）不能用 rename 替换。
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() && !info.IsDir() {
+		return os.WriteFile(path, data, 0600)
+	}
+	return privatefile.Write(path, data)
 }
 
 // precheck 逐个账号做建机前的不落地预检（提供商的 DryRun）：查的是将要真发的那份
