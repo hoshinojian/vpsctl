@@ -180,7 +180,7 @@ func postJSON(t *testing.T, url string, body any) (int, map[string]any) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeTestStream(t, resp.Body)
 	var out map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	return resp.StatusCode, out
@@ -197,7 +197,7 @@ func TestDropletsAggregation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeTestStream(t, resp.Body)
 	var got listResponse
 	_ = json.NewDecoder(resp.Body).Decode(&got)
 
@@ -230,7 +230,7 @@ func TestDropletsCarryBillingAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeTestStream(t, resp.Body)
 	var got listResponse
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		t.Fatal(err)
@@ -267,7 +267,7 @@ func TestIndexServed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeTestStream(t, resp.Body)
 	buf := make([]byte, 64)
 	n, _ := resp.Body.Read(buf)
 	if !strings.Contains(string(buf[:n]), "<!doctype html>") {
@@ -291,7 +291,7 @@ func TestIndexUIDirOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	closeTestStream(t, resp.Body)
 	if !strings.Contains(string(body), "dev-ui") {
 		t.Errorf("磁盘 index 应优先于内嵌: %q", string(body))
 	}
@@ -303,7 +303,7 @@ func TestIndexUIDirOverride(t *testing.T) {
 	defer srv2.Close()
 	resp2, _ := http.Get(srv2.URL + "/")
 	body2, _ := io.ReadAll(resp2.Body)
-	resp2.Body.Close()
+	closeTestStream(t, resp2.Body)
 	if !strings.Contains(string(body2), "<!doctype html>") {
 		t.Errorf("缺 index.html 应回退内嵌: %q", string(body2))
 	}
@@ -516,7 +516,7 @@ func TestCatalog(t *testing.T) {
 	}
 	var cat catalogResponse
 	_ = json.NewDecoder(resp.Body).Decode(&cat)
-	resp.Body.Close()
+	closeTestStream(t, resp.Body)
 	if len(cat.Accounts) != 1 || cat.Accounts[0] != "team3" || cat.Regions != nil {
 		t.Errorf("catalog = %+v", cat)
 	}
@@ -528,7 +528,7 @@ func TestCatalog(t *testing.T) {
 	}
 	cat = catalogResponse{}
 	_ = json.NewDecoder(resp.Body).Decode(&cat)
-	resp.Body.Close()
+	closeTestStream(t, resp.Body)
 	if len(cat.Regions) != 1 || len(cat.Sizes) != 1 || len(cat.Images) != 1 || len(cat.Keys) != 1 {
 		t.Errorf("catalog sections = %+v", cat)
 	}
@@ -541,7 +541,7 @@ func TestCatalog(t *testing.T) {
 	if resp2.StatusCode != http.StatusBadRequest {
 		t.Errorf("未知账号应 400, got %d", resp2.StatusCode)
 	}
-	resp2.Body.Close()
+	closeTestStream(t, resp2.Body)
 }
 
 func TestNoTokenLeak(t *testing.T) {
@@ -552,7 +552,7 @@ func TestNoTokenLeak(t *testing.T) {
 	})
 	resp, _ := http.Get(srv.URL + "/api/droplets")
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	closeTestStream(t, resp.Body)
 	if strings.Contains(string(body), "token") {
 		t.Error("响应不应包含 token 字样")
 	}
@@ -571,7 +571,7 @@ func TestAccountsListMasksSecrets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeTestStream(t, resp.Body)
 	body, _ := io.ReadAll(resp.Body)
 	var got struct {
 		Accounts []struct {
@@ -617,7 +617,7 @@ func TestAddAccount(t *testing.T) {
 	}
 	var dr listResponse
 	_ = json.NewDecoder(resp.Body).Decode(&dr)
-	resp.Body.Close()
+	closeTestStream(t, resp.Body)
 	found := false
 	for _, d := range dr.Droplets {
 		if d.Account == "newacct" {
@@ -740,7 +740,7 @@ func TestAddKeyPairAccount(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	closeTestStream(t, resp.Body)
 	if strings.Contains(string(body), "tc-secret") || strings.Contains(string(body), "AKIDexample") {
 		t.Errorf("账号视图泄漏了密钥对: %s", body)
 	}
@@ -829,16 +829,19 @@ func TestNMSPayload(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer openLn.Close()
+	defer closeTestStream(t, openLn)
 	go func() {
 		c, _ := openLn.Accept()
 		if c != nil {
-			c.Close()
+			_ = c.Close()
 		}
 	}()
-	closedLn, _ := net.Listen("tcp", "127.0.0.1:0")
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
 	closedPort := closedLn.Addr().(*net.TCPAddr).Port
-	closedLn.Close()
+	closeTestStream(t, closedLn)
 
 	newPayloadServer := func(t *testing.T, probePort int) *httptest.Server {
 		t.Helper()
@@ -870,7 +873,7 @@ func TestNMSPayload(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer closeTestStream(t, resp.Body)
 		var payload nms.Payload
 		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
@@ -900,7 +903,7 @@ func TestNMSPayload(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer closeTestStream(t, resp.Body)
 		var payload nms.Payload
 		_ = json.NewDecoder(resp.Body).Decode(&payload)
 		if len(payload.Nodes) != 0 {
@@ -920,7 +923,7 @@ func TestNMSPayload(t *testing.T) {
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Errorf("未知账号应 400, got %d", resp.StatusCode)
 		}
-		resp.Body.Close()
+		closeTestStream(t, resp.Body)
 	})
 }
 
@@ -1042,7 +1045,7 @@ func sendJSON(t *testing.T, method, url string, body any) (int, map[string]any) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeTestStream(t, resp.Body)
 	var out map[string]any
 	_ = json.NewDecoder(resp.Body).Decode(&out)
 	return resp.StatusCode, out
@@ -1064,7 +1067,7 @@ func TestOperationHistory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeTestStream(t, resp.Body)
 	body, _ := io.ReadAll(resp.Body)
 	var got struct {
 		Operations []struct {
@@ -1112,14 +1115,14 @@ func TestCreateStoresRandomPasswords(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	defer closeTestStream(t, ln)
 	go func() {
 		for {
 			c, _ := ln.Accept()
 			if c == nil {
 				return
 			}
-			c.Close()
+			_ = c.Close()
 		}
 	}()
 
@@ -1184,7 +1187,7 @@ func TestCreateStoresRandomPasswords(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	closeTestStream(t, resp.Body)
 	var listed listResponse
 	if err := json.Unmarshal(body, &listed); err != nil {
 		t.Fatal(err)
@@ -1211,7 +1214,7 @@ func TestCreateStoresRandomPasswords(t *testing.T) {
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		t.Fatal(err)
 	}
-	resp.Body.Close()
+	closeTestStream(t, resp.Body)
 	if len(payload.Nodes) != 3 {
 		t.Fatalf("nodes = %+v", payload.Nodes)
 	}
@@ -1253,7 +1256,7 @@ func dropletIDs(t *testing.T, base string) []string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeTestStream(t, resp.Body)
 	var got listResponse
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		t.Fatal(err)
@@ -1272,7 +1275,7 @@ func accountShares(t *testing.T, base string) map[string]string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer closeTestStream(t, resp.Body)
 	var got accountsResponse
 	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
 		t.Fatal(err)
@@ -1315,7 +1318,7 @@ func TestDropletsMergeSameCredentialAccounts(t *testing.T) {
 		t.Fatal(err)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	resp.Body.Close()
+	closeTestStream(t, resp.Body)
 	if strings.Contains(string(body), key) || strings.Contains(string(body), `"tok`) {
 		t.Error("账号视图外露了凭据或凭据身份: " + string(body))
 	}
@@ -1366,5 +1369,51 @@ func TestCredentialIdentityTracksAccountEdits(t *testing.T) {
 	}
 	if got := accountShares(t, srv.URL); got["team2-ci"] != "" {
 		t.Errorf("换成另一把 token 后不再是别名: %v", got)
+	}
+}
+
+func TestCatalogConcurrentFailures(t *testing.T) {
+	srv := testServer(t, map[string]*fakeProvider{"a1": {}})
+	resp, err := http.Get(srv.URL + "/api/catalog?account=a1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeTestStream(t, resp.Body)
+	var out catalogResponse
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil || len(out.Errors) != 4 {
+		t.Fatalf("应保留四项查询错误: %v %v", out.Errors, err)
+	}
+}
+
+func TestCreateStopsWhenInventoryFails(t *testing.T) {
+	p := &fakeProvider{}
+	srv := testServer(t, map[string]*fakeProvider{"a1": p})
+	code, _ := postJSON(t, srv.URL+"/api/create", createRequest{Account: "a1", Count: 1, Region: "r", Size: "s", Image: "i"})
+	if code != http.StatusBadGateway || len(p.creates) > 0 {
+		t.Fatalf("盘点失败仍建机: status=%d calls=%d", code, len(p.creates))
+	}
+}
+
+func TestRejectRepeatedMachineAcrossAliases(t *testing.T) {
+	p := &fakeProvider{servers: []provider.Server{{ID: "7", Status: "off"}}}
+	s := New([]fleet.AccountClient{{Name: "main", CredKey: "same", Provider: p}, {Name: "ci", CredKey: "same", Provider: p}}, &config.File{}, filepath.Join(t.TempDir(), "accounts.json"))
+	srv := httptest.NewServer(s.Handler())
+	defer srv.Close()
+	targets := []fleet.Target{{Account: "main", ID: "7"}, {Account: "ci", ID: "7"}}
+	for path, body := range map[string]map[string]any{"power": {"action": "power_off"}, "delete": {"count": 2}, "resize": {"size": "s"}, "rebuild": {"image": "i"}} {
+		body["targets"] = targets
+		if code, _ := postJSON(t, srv.URL+"/api/"+path, body); code != http.StatusBadRequest {
+			t.Errorf("%s 重复目标应 400, got %d", path, code)
+		}
+	}
+	if len(p.powerCalls)+len(p.deletes)+len(p.resizes)+len(p.rebuilds) != 0 {
+		t.Error("不能发起任何操作")
+	}
+}
+
+func closeTestStream(t *testing.T, c io.Closer) {
+	t.Helper()
+	if err := c.Close(); err != nil {
+		t.Errorf("关闭测试资源: %v", err)
 	}
 }

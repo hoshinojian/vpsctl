@@ -5,6 +5,7 @@ package webui
 import (
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -149,11 +150,6 @@ func (s *Server) Handler() http.Handler {
 
 // ---- API 结构 ----
 
-type target struct {
-	Account string `json:"account"`
-	ID      string `json:"id"`
-}
-
 type uiDroplet struct {
 	fleet.ServerJSON
 	Provider string `json:"provider"`
@@ -184,14 +180,14 @@ type resultsResponse struct {
 }
 
 type powerRequest struct {
-	Targets []target `json:"targets"`
-	Action  string   `json:"action"`
+	Targets []fleet.Target `json:"targets"`
+	Action  string         `json:"action"`
 }
 
 type deleteRequest struct {
-	Targets       []target `json:"targets"`
-	Count         int      `json:"count"` // 必须等于 len(targets)，防误操作
-	ShutdownFirst bool     `json:"shutdown_first"`
+	Targets       []fleet.Target `json:"targets"`
+	Count         int            `json:"count"` // 必须等于 len(targets)，防误操作
+	ShutdownFirst bool           `json:"shutdown_first"`
 }
 
 // ---- handlers ----
@@ -237,10 +233,12 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	start := 1
-	if servers, err := clients[0].Provider.List(r.Context()); err == nil {
-		start = fleet.NextStartIndex(servers, req.Prefix, req.Account, req.Region)
+	servers, err := clients[0].Provider.List(r.Context())
+	if err != nil {
+		httpError(w, http.StatusBadGateway, "盘点现有节点失败，未建机: "+err.Error())
+		return
 	}
+	start := fleet.NextStartIndex(servers, req.Prefix, req.Account, req.Region)
 	opts := fleet.Options{
 		Clients: clients, Count: req.Count, Prefix: req.Prefix, StartIndex: start,
 		Region: req.Region, Size: req.Size, Image: req.Image,
@@ -268,10 +266,12 @@ func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
 		httpError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	// 落库失败时密码已打到 serve 的终端（RecordOrPrint）；节点是真建出来了，结果照常返回
+	// 落库失败时尝试把密码写到 serve 的终端（RecordOrPrint）；节点是真建出来了，结果照常返回
 	recordErr := passwords.RecordOrPrint(res.Created, generated, os.Stderr)
 	detail := fmt.Sprintf("创建 %d 台（%s/%s）", len(res.Created), req.Region, req.Size)
-	if recordErr != nil {
+	if errors.Is(recordErr, nodepass.ErrEmergencyOutput) {
+		detail += "；随机密码入库和应急输出均失败"
+	} else if recordErr != nil {
 		detail += "；随机密码没能记入密码库，见 serve 终端输出"
 	}
 	s.logOp("create", detail, len(res.Created), len(res.Errors))
@@ -314,11 +314,14 @@ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
 		keys    []provider.SSHKey
 	)
 	errs := map[string]string{}
+	var errMu sync.Mutex
 	var wg sync.WaitGroup
 	run := func(name string, fn func() error) {
 		defer wg.Done()
 		if err := fn(); err != nil {
+			errMu.Lock()
 			errs[name] = err.Error()
+			errMu.Unlock()
 		}
 	}
 	wg.Add(4)
@@ -395,11 +398,11 @@ func (s *Server) handlePower(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clients, _, _ := s.snapshot()
-	targets := make([]fleet.Target, len(req.Targets))
-	for i, t := range req.Targets {
-		targets[i] = fleet.Target{Account: t.Account, ID: t.ID}
+	if err := fleet.ValidateTargets(clients, req.Targets); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	res := fleet.PowerBatch(r.Context(), clients, targets, req.Action)
+	res := fleet.PowerBatch(r.Context(), clients, req.Targets, req.Action)
 	ok, fail := 0, 0
 	for _, x := range res {
 		if x.OK {
@@ -431,11 +434,11 @@ func (s *Server) handleDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clients, _, _ := s.snapshot()
-	targets := make([]fleet.Target, len(req.Targets))
-	for i, t := range req.Targets {
-		targets[i] = fleet.Target{Account: t.Account, ID: t.ID}
+	if err := fleet.ValidateTargets(clients, req.Targets); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
 	}
-	res := fleet.DeleteBatch(r.Context(), clients, targets, fleet.DeleteOptions{
+	res := fleet.DeleteBatch(r.Context(), clients, req.Targets, fleet.DeleteOptions{
 		ShutdownFirst: req.ShutdownFirst,
 		Wait:          s.deleteWait,
 		Poll:          s.pollEvery,
@@ -479,8 +482,8 @@ func (s *Server) loginFor() (fleet.LoginFor, error) {
 // handleRebuild 重装选中节点（镜像必填，磁盘清空不可恢复）。
 func (s *Server) handleRebuild(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Targets []target `json:"targets"`
-		Image   string   `json:"image"`
+		Targets []fleet.Target `json:"targets"`
+		Image   string         `json:"image"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -494,13 +497,16 @@ func (s *Server) handleRebuild(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clients, _, _ := s.snapshot()
-	targets := toFleetTargets(req.Targets)
+	if err := fleet.ValidateTargets(clients, req.Targets); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	loginFor, err := s.loginFor()
 	if err != nil {
 		httpError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	res := fleet.RebuildBatch(r.Context(), clients, targets, req.Image, s.deleteWait, s.pollEvery, loginFor)
+	res := fleet.RebuildBatch(r.Context(), clients, req.Targets, req.Image, s.deleteWait, s.pollEvery, loginFor)
 	ok, fail := 0, 0
 	for _, x := range res {
 		if x.OK {
@@ -520,9 +526,9 @@ func (s *Server) handleRebuild(w http.ResponseWriter, r *http.Request) {
 // handleResize 改配选中节点（关机→改配→开机链由 fleet 编排）。
 func (s *Server) handleResize(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Targets    []target `json:"targets"`
-		Size       string   `json:"size"`
-		ResizeDisk bool     `json:"resize_disk"`
+		Targets    []fleet.Target `json:"targets"`
+		Size       string         `json:"size"`
+		ResizeDisk bool           `json:"resize_disk"`
 	}
 	if !readJSON(w, r, &req) {
 		return
@@ -536,8 +542,11 @@ func (s *Server) handleResize(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	clients, _, _ := s.snapshot()
-	targets := toFleetTargets(req.Targets)
-	res := fleet.ResizeBatch(r.Context(), clients, targets, req.Size, req.ResizeDisk, s.deleteWait, s.pollEvery)
+	if err := fleet.ValidateTargets(clients, req.Targets); err != nil {
+		httpError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	res := fleet.ResizeBatch(r.Context(), clients, req.Targets, req.Size, req.ResizeDisk, s.deleteWait, s.pollEvery)
 	ok, fail := 0, 0
 	for _, x := range res {
 		if x.OK {
@@ -561,14 +570,6 @@ func deletedTargets(res []fleet.OpResult) []fleet.Target {
 		if r.OK {
 			out = append(out, fleet.Target{Account: r.Account, ID: r.ID})
 		}
-	}
-	return out
-}
-
-func toFleetTargets(ts []target) []fleet.Target {
-	out := make([]fleet.Target, len(ts))
-	for i, t := range ts {
-		out[i] = fleet.Target{Account: t.Account, ID: t.ID}
 	}
 	return out
 }
